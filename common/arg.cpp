@@ -2771,15 +2771,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NGRAM_ON_DISK"));
     add_opt(common_arg(
-        {"-mp", "--model-ple"}, "FNAME",
-        "read the n-gram hash-embedding table (per_layer_token_embd) from this GGUF instead of\n"
-        "the main model file, so different tables can be tested without requantizing the rest\n"
-        "of the model. Implies --ngram-on-disk. qwen4exp only, joined table layout only\n"
-        "(default: read the table from the main model file)",
+        {"--ple", "-mp", "--model-ple"}, "FNAME",
+        "GGUF with per-layer embedding (PLE) tables to use instead of the tables in the model file; each tensor in it\n"
+        "replaces (or supplies, for a model file without it) the lookup table of the same name and must have the same shape.\n"
+        "Its keys must match the model. Implies --ngram-on-disk (default: unused)",
         [](common_params & params, const std::string & value) {
-            params.path_ple = value;
+            params.model.ple = value;
         }
-    ).set_env("LLAMA_ARG_MODEL_PLE"));
+    ).set_env("LLAMA_ARG_PLE"));
     add_opt(common_arg(
         {"--ngram-io-threads"}, "N",
         string_format("threads reading n-gram rows for --ngram-on-disk (default: %d)", params.ple_io_threads),
