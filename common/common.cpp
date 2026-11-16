@@ -2238,11 +2238,11 @@ bool common_prompt_batch_decode(
 }
 
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    return data_tgt->size() + data_dft->size() + data_spec->size();
 }
 
 bool common_prompt_checkpoint::empty() const {
-    return data_tgt.empty();
+    return data_tgt->empty();
 }
 
 void common_prompt_checkpoint::clear() {
@@ -2251,9 +2251,9 @@ void common_prompt_checkpoint::clear() {
     pos_min = 0;
     pos_max = 0;
 
-    data_tgt.clear();
-    data_dft.clear();
-    data_spec.clear();
+    data_tgt = std::make_shared<ckpt_data>();
+    data_dft = std::make_shared<ckpt_data>();
+    data_spec = std::make_shared<ckpt_data>();
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -2275,9 +2275,10 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_tgt.resize(ckpt_size);
+    data_tgt = std::make_shared<ckpt_data>();
+    data_tgt->resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt->data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2293,9 +2294,10 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
+    data_dft = std::make_shared<ckpt_data>();
+    data_dft->resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft->data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2309,13 +2311,13 @@ void common_prompt_checkpoint::load_tgt(
         return;
     }
 
-    if (data_tgt.empty()) {
+    if (data_tgt->empty()) {
         return;
     }
 
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
-    if (n != data_tgt.size()) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt.size(), n);
+    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt->data(), data_tgt->size(), seq_id, flags);
+    if (n != data_tgt->size()) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt->size(), n);
     }
 }
 
@@ -2327,21 +2329,22 @@ void common_prompt_checkpoint::load_dft(
         return;
     }
 
-    if (data_dft.empty()) {
+    if (data_dft->empty()) {
         return;
     }
 
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags);
-    if (n != data_dft.size()) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_dft.size(), n);
+    const size_t n = llama_state_seq_set_data_ext(ctx, data_dft->data(), data_dft->size(), seq_id, flags);
+    if (n != data_dft->size()) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_dft->size(), n);
     }
 }
 
 void common_prompt_checkpoint::clear_tgt() {
-    data_tgt.clear();
+    // drop our ref; aliased owners keep the snapshot alive
+    data_tgt = std::make_shared<ckpt_data>();
 }
 
 void common_prompt_checkpoint::clear_dft() {
-    data_dft.clear();
-    data_spec.clear();
+    data_dft  = std::make_shared<ckpt_data>();
+    data_spec = std::make_shared<ckpt_data>();
 }

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 #include <map>
+#include <memory>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -1211,12 +1212,17 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    // refcounted so the slot chain and a prompt cache entry can alias the same
+    // snapshot instead of copying it. writes always swap in a fresh buffer, so
+    // an aliased checkpoint is never mutated through another owner
+    using ckpt_data = std::vector<uint8_t>;
+
+    std::shared_ptr<ckpt_data> data_tgt = std::make_shared<ckpt_data>();
+    std::shared_ptr<ckpt_data> data_dft = std::make_shared<ckpt_data>();
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
-    std::vector<uint8_t> data_spec;
+    std::shared_ptr<ckpt_data> data_spec = std::make_shared<ckpt_data>();
 
     size_t size() const;
 
