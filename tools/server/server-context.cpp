@@ -2935,14 +2935,17 @@ private:
         llama_batch batch_view;
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+        int32_t n_try = n_batch; // width of the previous attempt at this off
+        int n_retry = 0;        // number of failed attempts at this off
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            // never cut a speculative draft run, or the slot could not be verified against its logits
+            const int32_t n_tokens = spec_batch_width(off, std::min(n_batch, batch.size() - off), n_try);
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch_view = batch.get_view(off, n_tokens);
-                bool ok = decode(n_batch, off, batch_view);
+                bool ok = decode(n_batch, n_retry, off, batch_view);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -2953,8 +2956,11 @@ private:
 
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
+                    n_try = n_batch;
+                    n_retry = 0;
                 } else {
                     // try again with the updated n_batch
+                    n_try = n_tokens;
                     continue;
                 }
             } catch (const std::exception & e) {
@@ -3713,9 +3719,36 @@ private:
         }
     }
 
+    // end a sub-batch before a draft run it cannot cover, or take the run whole once
+    // ref: https://github.com/ggml-org/llama.cpp/issues/24840
+    int32_t spec_batch_width(int32_t off, int32_t n_tokens, int32_t n_prev) {
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.spec_i_batch.empty()) {
+                return;
+            }
+
+            const int32_t i0 = slot.spec_i_batch.front();
+            const int32_t i1 = i0 + (int32_t) slot.spec_i_batch.size();
+
+            if (!(off < i0 && i0 < off + n_tokens)) {
+                return;
+            }
+
+            if (i1 - off < n_prev) {
+                // stretch this attempt to cover the run, still under the previous width
+                n_tokens = std::max(n_tokens, i1 - off);
+            } else {
+                // the run is too wide - its head gets verified in a later window
+                n_tokens = std::min(n_tokens, i0 - off);
+            }
+        });
+
+        return n_tokens;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off, llama_batch & batch_view) {
+    bool decode(int32_t & n_batch, int32_t & n_retry, int32_t off, llama_batch & batch_view) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -3796,10 +3829,12 @@ private:
                 }
             }
 
-            // retry with half the batch size to try to find a free slot in the KV cache
+            // shrink to find a free slot in the KV cache: halve once, then 2/3 of the attempt
             if (!try_clear_idle_slots()) {
-                n_batch /= 2;
+                n_batch = n_retry == 0 ? n_batch / 2 : std::max(1, batch_view.n_tokens * 2 / 3);
             }
+
+            n_retry++;
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
@@ -3857,16 +3892,6 @@ private:
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
         };
-
-        // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
-        // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
-        iterate(slots, [&](server_slot & slot) {
-            for (auto & i : slot.spec_i_batch) {
-                if (!is_inside_view(i)) {
-                    throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
-                }
-            }
-        });
 
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
             return params_base.special ||
@@ -3972,16 +3997,35 @@ private:
                 return;
             }
 
+            if (!is_inside_view(slot.spec_i_batch.front())) {
+                return; // the sub-batch owning the run handles it
+            }
+
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
             GGML_ASSERT(n_draft > 0);
 
+            // a run can be wider than the sub-batch - verify only the part evaluated here
+            size_t n_eval = 1;
+            while (n_eval < slot.spec_i_batch.size() && is_inside_view(slot.spec_i_batch[n_eval])) {
+                n_eval++;
+            }
+
+            const std::vector<int32_t> i_batch_head(slot.spec_i_batch.begin(), slot.spec_i_batch.begin() + n_eval);
+            const std::vector<llama_token> draft_head(slot.spec_draft.begin(), slot.spec_draft.begin() + n_eval - 1);
+            const std::vector<common_speculative_token_dist> dists_head(slot.spec_dists.begin(),
+                slot.spec_dists.begin() + std::min(n_eval - 1, slot.spec_dists.size()));
+
+            const auto & i_batch = n_eval < slot.spec_i_batch.size() ? i_batch_head : slot.spec_i_batch;
+            const auto & draft   = n_eval < slot.spec_i_batch.size() ? draft_head   : slot.spec_draft;
+            const auto & dists   = n_eval < slot.spec_i_batch.size() ? dists_head   : slot.spec_dists;
+
             // verify and try to accept the draft
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
-                GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
+                GGML_ASSERT(i_batch.size() == draft.size() + 1);
                 // synthetic acceptance is benchmark-only and handles replay itself
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
@@ -3991,23 +4035,23 @@ private:
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     accepted = server_sample_and_accept_synth(
-                            slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
+                            slot.smpl.get(), slot.ctx_tgt, i_batch, draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     // replayed tokens were accepted before the restore. Re-verifying them can
                     // disagree when logits depend on batch shape, and each disagreement restores
                     // the same checkpoint again, so the slot stops making progress.
-                    accepted = slot.spec_draft;
+                    accepted = draft;
                     for (const llama_token id : accepted) {
                         common_sampler_accept(slot.smpl.get(), id, true);
                     }
-                    accepted.push_back(common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch.back()));
+                    accepted.push_back(common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_batch.back()));
                     common_sampler_accept(slot.smpl.get(), accepted.back(), true);
                 } else if (can_rollback && slot.task->params.sampling.temp > 0.0f &&
-                           slot.spec_dists.size() == slot.spec_draft.size()) {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_dists);
+                           dists.size() == draft.size()) {
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, i_batch, draft, dists);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, i_batch, draft);
                 }
                 slot.spec_i_batch.clear();
 
