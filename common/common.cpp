@@ -2237,6 +2237,18 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+#if defined(LLAMA_CKPT_SUM_AUDIT)
+static uint64_t common_ckpt_sum(const std::vector<uint8_t> & data) {
+    uint64_t res = data.size();
+
+    for (const uint8_t byte : data) {
+        res = (res ^ byte) * 109951199577989121ULL;
+    }
+
+    return res;
+}
+#endif // LLAMA_CKPT_SUM_AUDIT
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt->size() + data_dft->size() + data_spec->size();
 }
@@ -2254,7 +2266,37 @@ void common_prompt_checkpoint::clear() {
     data_tgt = std::make_shared<ckpt_data>();
     data_dft = std::make_shared<ckpt_data>();
     data_spec = std::make_shared<ckpt_data>();
+
+    stamp();
 }
+
+#if defined(LLAMA_CKPT_SUM_AUDIT)
+void common_prompt_checkpoint::stamp() {
+    sum_tgt  = common_ckpt_sum(*data_tgt);
+    sum_dft  = common_ckpt_sum(*data_dft);
+    sum_spec = common_ckpt_sum(*data_spec);
+}
+
+void common_prompt_checkpoint::stamp_spec() {
+    sum_spec = common_ckpt_sum(*data_spec);
+}
+
+const char * common_prompt_checkpoint::drifted() const {
+    if (sum_tgt != common_ckpt_sum(*data_tgt)) {
+        return "tgt";
+    }
+
+    if (sum_dft != common_ckpt_sum(*data_dft)) {
+        return "dft";
+    }
+
+    if (sum_spec != common_ckpt_sum(*data_spec)) {
+        return "spec";
+    }
+
+    return nullptr;
+}
+#endif // LLAMA_CKPT_SUM_AUDIT
 
 void common_prompt_checkpoint::update_pos(
         int64_t n_tokens,
@@ -2282,6 +2324,8 @@ void common_prompt_checkpoint::update_tgt(
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+
+    stamp();
 }
 
 void common_prompt_checkpoint::update_dft(
@@ -2301,6 +2345,8 @@ void common_prompt_checkpoint::update_dft(
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+
+    stamp();
 }
 
 void common_prompt_checkpoint::load_tgt(
@@ -2342,9 +2388,13 @@ void common_prompt_checkpoint::load_dft(
 void common_prompt_checkpoint::clear_tgt() {
     // drop our ref; aliased owners keep the snapshot alive
     data_tgt = std::make_shared<ckpt_data>();
+
+    stamp();
 }
 
 void common_prompt_checkpoint::clear_dft() {
     data_dft  = std::make_shared<ckpt_data>();
     data_spec = std::make_shared<ckpt_data>();
+
+    stamp();
 }

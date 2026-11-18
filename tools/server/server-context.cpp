@@ -215,6 +215,27 @@ struct server_batch {
         batch_rendered = true;
     }
 
+    // rewrite a rendered range in place, keeping the batch indices intact
+    void set_run(int32_t off, const llama_tokens & ids, llama_pos pos0) {
+        GGML_ASSERT(batch.pos != nullptr);
+        GGML_ASSERT(batch_rendered);
+        GGML_ASSERT(!has_embd);
+        GGML_ASSERT(off >= 0 && off + (int32_t) ids.size() <= size());
+
+        for (size_t i = 0; i < ids.size(); i++) {
+            auto & t = tokens[off + (int32_t) i];
+
+            t.token = ids[i];
+            t.pos   = pos0 + (llama_pos) i;
+
+            if (batch.token != nullptr) {
+                batch.token[off + (int32_t) i] = ids[i];
+            }
+
+            batch.pos[off + (int32_t) i] = t.pos;
+        }
+    }
+
     llama_batch get_view(int32_t off, int32_t n_tokens) const {
         GGML_ASSERT(batch.pos != nullptr);
         GGML_ASSERT(batch_rendered);
@@ -507,6 +528,10 @@ struct server_slot {
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
+        if (!spec_i_batch.empty()) {
+            return; // the run is already staged in the accumulation from a previous sub-batch
+        }
+
         bool add_ok = true;
         if (spec_draft.empty()) {
             // no speculative decoding
@@ -829,6 +854,13 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
     return try_decode();
 }
+
+// the checkpoint content audit is compiled in only with -DLLAMA_CKPT_SUM_AUDIT
+#if defined(LLAMA_CKPT_SUM_AUDIT)
+#   define CKPT_SUM_AUDIT(slot, ckpt, what) audit_ckpt(slot, ckpt, what)
+#else
+#   define CKPT_SUM_AUDIT(slot, ckpt, what)
+#endif
 
 //
 // server_context_impl (private implementation)
@@ -1389,7 +1421,12 @@ private:
         {
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
-            batch.init(std::max(n_batch, params_base.n_parallel), n_embd);
+
+            // under speculative decoding, every slot can hold its sampled token and a full draft in the accumulation
+            const int32_t n_draft = spec ? std::max<int32_t>(0, common_speculative_n_max(spec.get())) : 0;
+            const int32_t n_spec  = params_base.n_parallel * (1 + n_draft);
+
+            batch.init(std::max(std::max(n_batch, params_base.n_parallel), n_spec), n_embd);
         }
 
         if (params_base.cache_ram_mib != 0) {
@@ -2365,6 +2402,24 @@ private:
         return true;
     }
 
+#if defined(LLAMA_CKPT_SUM_AUDIT)
+    // log checkpoint content at capture and at use, flagging any buffer that changed
+    // since it was written
+    void audit_ckpt(server_slot & slot, const common_prompt_checkpoint & ckpt, const char * what) {
+        const char * bad = ckpt.drifted();
+
+        SLT_WRN(slot, "ckpt sum %s: %s pos=[%d, %d] n_tokens = %" PRId64
+                ", tgt = %zu / %016" PRIx64 " (refs %zu)"
+                ", dft = %zu / %016" PRIx64 " (refs %zu)"
+                ", spec = %zu / %016" PRIx64 " (refs %zu)\n",
+                bad ? "DRIFT" : "ok", what,
+                ckpt.pos_min, ckpt.pos_max, ckpt.n_tokens,
+                ckpt.data_tgt->size(),  ckpt.sum_tgt,  (size_t) ckpt.data_tgt.use_count(),
+                ckpt.data_dft->size(),  ckpt.sum_dft,  (size_t) ckpt.data_dft.use_count(),
+                ckpt.data_spec->size(), ckpt.sum_spec, (size_t) ckpt.data_spec.use_count());
+    }
+#endif // LLAMA_CKPT_SUM_AUDIT
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2424,6 +2479,9 @@ private:
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, *cur.data_spec);
+        cur.stamp_spec();
+
+        CKPT_SUM_AUDIT(slot, cur, "captured");
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3134,6 +3192,8 @@ private:
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
+            CKPT_SUM_AUDIT(slot, ckpt, "draft restore");
+
             if (ctx_dft) {
                 if (use_ckpt_dft) {
                     ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -3169,6 +3229,8 @@ private:
                 if (use_ckpt_dft) {
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
+
+                CKPT_SUM_AUDIT(slot, ckpt, "spec capture");
             }
         });
 
@@ -3442,6 +3504,8 @@ private:
                                     bool do_reset = it == slot.prompt.checkpoints.rend();
 
                                     if (!do_reset) {
+                                        CKPT_SUM_AUDIT(slot, *it, "prompt restore");
+
                                         // restore the context checkpoint
                                         it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                                         it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -4012,6 +4076,9 @@ private:
                 n_eval++;
             }
 
+            // the run's indices in the accumulation, before it gets resolved below
+            const std::vector<int32_t> i_batch_run(slot.spec_i_batch);
+
             const std::vector<int32_t> i_batch_head(slot.spec_i_batch.begin(), slot.spec_i_batch.begin() + n_eval);
             const std::vector<llama_token> draft_head(slot.spec_draft.begin(), slot.spec_draft.begin() + n_eval - 1);
             const std::vector<common_speculative_token_dist> dists_head(slot.spec_dists.begin(),
@@ -4020,6 +4087,17 @@ private:
             const auto & i_batch = n_eval < slot.spec_i_batch.size() ? i_batch_head : slot.spec_i_batch;
             const auto & draft   = n_eval < slot.spec_i_batch.size() ? draft_head   : slot.spec_draft;
             const auto & dists   = n_eval < slot.spec_i_batch.size() ? dists_head   : slot.spec_dists;
+
+            // the run indices are absolute in the accumulation, the sampler reads the sub-batch view
+            std::vector<int32_t> i_batch_view(i_batch.size());
+            for (size_t i = 0; i < i_batch.size(); i++) {
+                i_batch_view[i] = i_batch[i] - off;
+            }
+
+            // the draft tail left un-evaluated by a cut run, staged back into the same indices
+            std::vector<llama_token> pending_draft;
+            std::vector<common_speculative_token_dist> pending_dists;
+            std::vector<int32_t> pending_idx;
 
             // verify and try to accept the draft
             {
@@ -4035,7 +4113,7 @@ private:
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     accepted = server_sample_and_accept_synth(
-                            slot.smpl.get(), slot.ctx_tgt, i_batch, draft,
+                            slot.smpl.get(), slot.ctx_tgt, i_batch_view, draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     // replayed tokens were accepted before the restore. Re-verifying them can
@@ -4045,13 +4123,13 @@ private:
                     for (const llama_token id : accepted) {
                         common_sampler_accept(slot.smpl.get(), id, true);
                     }
-                    accepted.push_back(common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_batch.back()));
+                    accepted.push_back(common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, i_batch_view.back()));
                     common_sampler_accept(slot.smpl.get(), accepted.back(), true);
                 } else if (can_rollback && slot.task->params.sampling.temp > 0.0f &&
                            dists.size() == draft.size()) {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, i_batch, draft, dists);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, i_batch_view, draft, dists);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, i_batch, draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, i_batch_view, draft);
                 }
                 slot.spec_i_batch.clear();
 
@@ -4079,6 +4157,8 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        CKPT_SUM_AUDIT(slot, ckpt, "spec restore");
+
                         ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
                         if (slot.ctx_dft) {
@@ -4096,6 +4176,21 @@ private:
 
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                }
+
+                // the window ended inside the run - keep the drafts it never evaluated pending
+                if (n_eval < i_batch_run.size() && !use_ckpt_tgt) {
+                    const size_t j      = accepted.size() - 1;
+                    const size_t n_keep = n_draft - n_eval;
+
+                    GGML_ASSERT(j + n_keep <= n_draft);
+
+                    pending_draft.assign(slot.spec_draft.begin() + j, slot.spec_draft.begin() + j + n_keep);
+                    pending_idx.assign(i_batch_run.begin() + n_eval, i_batch_run.end());
+
+                    if (slot.spec_dists.size() == n_draft) {
+                        pending_dists.assign(slot.spec_dists.begin() + j, slot.spec_dists.begin() + j + n_keep);
+                    }
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
@@ -4153,6 +4248,26 @@ private:
 
                     return;
                 }
+            }
+
+            // stage the pending tail only for a slot that keeps generating, the tokens below are
+            // decoded by later sub-batches
+            if (!pending_draft.empty()) {
+                const llama_pos pos0 = slot.prompt.tokens.pos_next();
+
+                llama_tokens pending;
+
+                pending.push_back(slot.sampled);
+                pending.insert(pending.end(), pending_draft.begin(), pending_draft.end());
+
+                batch.set_run(pending_idx.front(), pending, pos0);
+
+                slot.prompt.tokens.push_back(slot.sampled);
+                slot.prompt.tokens.insert(pending_draft);
+
+                slot.spec_draft = std::move(pending_draft);
+                slot.spec_dists = std::move(pending_dists);
+                slot.spec_i_batch = std::move(pending_idx);
             }
 
             slot.print_timings_tg();

@@ -1224,6 +1224,13 @@ struct common_prompt_checkpoint {
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::shared_ptr<ckpt_data> data_spec = std::make_shared<ckpt_data>();
 
+#if defined(LLAMA_CKPT_SUM_AUDIT)
+    // content digests taken when each buffer was written, for the checksum audit
+    uint64_t sum_tgt  = 0;
+    uint64_t sum_dft  = 0;
+    uint64_t sum_spec = 0;
+#endif
+
     size_t size() const;
 
     bool empty() const;
@@ -1256,4 +1263,20 @@ struct common_prompt_checkpoint {
 
     void clear_tgt();
     void clear_dft();
+
+    // the audit is compiled in only with -DLLAMA_CKPT_SUM_AUDIT
+#if defined(LLAMA_CKPT_SUM_AUDIT)
+    // digest the current content of all buffers
+    void stamp();
+
+    // digest the current content of data_spec only
+    void stamp_spec();
+
+    // name of a buffer whose content changed since stamping, else nullptr
+    const char * drifted() const;
+#else
+    void stamp() {}
+    void stamp_spec() {}
+    const char * drifted() const { return nullptr; }
+#endif
 };

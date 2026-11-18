@@ -125,6 +125,13 @@ option(LLAMA_SANITIZE_THREAD    "llama: enable thread sanitizer"    OFF)
 option(LLAMA_SANITIZE_ADDRESS   "llama: enable address sanitizer"   OFF)
 option(LLAMA_SANITIZE_UNDEFINED "llama: enable undefined sanitizer" OFF)
 
+# audit
+option(LLAMA_CKPT_SUM_AUDIT "llama: checkpoint content digest audit" OFF)
+
+if (LLAMA_CKPT_SUM_AUDIT)
+    add_compile_definitions(LLAMA_CKPT_SUM_AUDIT)
+endif()
+
 # utils
 option(LLAMA_BUILD_COMMON "llama: build common utils library" ${LLAMA_STANDALONE})
 
