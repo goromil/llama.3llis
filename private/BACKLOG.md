@@ -213,3 +213,33 @@ Format: what / why / how to execute / exit criteria / status.
 - Status: OPEN - diagnosis present (#24840), fix NOT picked. Requires the
   user's decision before coding (per AGENTS: guide, don't solve; confirm
   comprehension first).
+
+## B9. Land the UI asset provisioning hunks (added 11-19)
+
+- What: scripts/ui-assets.cmake carries the fix uncommitted (+70 / -23):
+  required-asset predicate split out (ui_missing_assets), bounded walk back
+  over build bumps before `latest` (version_candidates), extracted tree
+  validated BEFORE the stamp with DIST_DIR wiped on refusal, and the
+  no-assets fallback naming the offline escape (release archive ->
+  tools/ui/dist).
+- Why: a fresh clone cannot configure today. Build number 11383 asks the
+  bucket for b11383 (tools/ui/CMakeLists.txt:26-27), which is 404; the old
+  candidate list fell to `latest`, a newer skewed tree with no
+  bundle[hash].js/.css and no workbox[hash].js, and died at embedding time.
+  The user's rule is that builds work with ZERO env-var setting, so HF_UI_VERSION
+  is not an acceptable fix. See FINDINGS F8.
+- How: dedupe decided 11-19 (user): `version_candidates` now guards the
+  trailing append with `if(NOT "latest" IN_LIST cands)`, so an explicit
+  HF_VERSION=latest asks once. Then one hunk, ui-assets.cmake only.
+- Exit criteria: the two `cmake -P` gates in RUNBOOK "UI asset
+  provisioning gates" reproduce from the committed file (b11383 -> resolved
+  b11382 + stamp ggml-org/llama-ui|b11383 + 70 assets; latest -> refused
+  on the three names + 0 assets + no stamp), .\build-vulkan.ps1 incremental
+  green with nothing set in the shell, docs say so in FINDINGS/NOTES/RUNBOOK.
+- Also owed here: DONE 11-19 - wiped the untracked `$binDir/` droppings at
+  repo root (my single-quoted-path probe tree, 96 files + dist.tar.gz + stamp
+  keyed "ggml-org/llama-ui|$version") on the user's confirmation.
+- Status: COMMITTED 11-19 - 1de4a7898 (ui-assets.cmake alone), on the user's
+  approval. Never pushed. The Hadamard hunks landed beside it as 171554453
+  (src/llama-model-saver.cpp) and 2dc7514b9 (src/llama-graph.cpp +
+  tests/test-llama-archs.cpp).

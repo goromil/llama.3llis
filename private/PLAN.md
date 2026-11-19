@@ -1,12 +1,23 @@
 # PLAN.md - phased plan (agentai fork)
 
-## IMMEDIATE NEXT STEPS (2026-11-17)
+## IMMEDIATE NEXT STEPS (2026-11-19)
 
 1. cd C:\Users\admin\source\ai\agentai\llama.cpp
-2. STATE.md refreshed at 11-17 (F6 -> 636f393ad, F7 -> 97e230c8f, both
-   committed, neither pushed).
+2. STATE.md refreshed at 11-19 (UI assets staged, fix committed). HEAD
+   2dc7514b9, atop 171554453, 1de4a7898, c3e4c6bd1, 37b94a74f, a330f856e,
+   97e230c8f, 636f393ad, 060e10051. None pushed.
 3. Ordered queue:
-   1. BACKLOG B8 - spec-decode sub-batch abort under >=2 streams. Needs the
+   1. DONE 11-19: landed the three hunks on the user's approval -
+      1de4a7898 ui : provision assets the bucket has not published yet
+      (scripts/ui-assets.cmake alone), 171554453 llama : keep the
+      Hadamard fold when saving a model (src/llama-model-saver.cpp alone),
+      2dc7514b9 llama : assert the fold signs span the operand they
+      transform (src/llama-graph.cpp + tests/test-llama-archs.cpp).
+      Assisted-by: OpenCode, never pushed, never `gh pr create`.
+   2. DONE 11-19: version_candidates `latest` duplicate deduped (guarded
+      with `if(NOT "latest" IN_LIST cands)`), `latest` gate asks once.
+   3. DONE 11-19: `$binDir/` probe droppings wiped, user confirmed.
+   4. BACKLOG B8 - spec-decode sub-batch abort under >=2 streams. Needs the
       user's fix choice (candidate A or B) before any code.
    2. macube-tunnel-loop + macube-wifi-loop restore, with macube-strata-loop
       left Disabled. Needs the user's answer on how tunnel-loop interferes

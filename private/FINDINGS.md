@@ -277,3 +277,79 @@ Gate verdict: `build-vulkan` rebuilt with all four hunks; ran
 `Qwen3.8-Flash-Next-Gyro-Coder-L-TQ3_0-noPLE.gguf`: prefill 62 tok + eval
 16 tok, coherent, 15 graphs reused, no AV, no :537
 (`Temp/opencode/gate-hunkD6.log`). See BACKLOG B7.
+
+## F8. UI assets: the build dies on the version bump. 2026-11-19
+
+Confidence: high (source read + `cmake -P` gates on this box).
+
+Root cause chain, `tools/ui/CMakeLists.txt` + `scripts/ui-assets.cmake`:
+- Version derived from build number: `CMakeLists.txt:26-27` sets
+  `HF_UI_VERSION = b${LLAMA_BUILD_NUMBER}`; this tree builds 11383, so the
+  fetch asks for `b11383`.
+- The bucket has no `b11383` yet: `curl.exe -s -I` on
+  `https://huggingface.co/buckets/ggml-org/llama-ui/resolve/<v>/dist.tar.gz.sha256`
+  gives 404 for `b11383`, 302 for `b11382` and for `latest`. Upstream
+  publishes the UI build behind the C++ build bump, so the newest build
+  number can be ahead of the bucket.
+- Before this fix the candidate list was only `{b11383, latest}` and the
+  download accepted anything carrying `index.html`. `latest` serves a NEWER
+  tree of a different layout (96 files: `_app/immutable/{assets,chunks,entry,nodes}`,
+  `recommended-mcp/`, `service-worker.js`), with no `bundle[hash].js`, no
+  `bundle[hash].css`, no `workbox[hash].js`. That tree embedded and the build
+  died later at embedding time on the `ui_validate_assets` FATAL_ERROR.
+- No lever the user lifts fixes this honestly: `HF_UI_VERSION`
+  (`CMakeLists.txt:24-25`) is the only env var on the path and pinning it is
+  a lie, not a fix. Builds must work with zero env-var setting.
+
+Fix, `scripts/ui-assets.cmake` (+70 / -23, NOT committed as of 11-19):
+1. `ui_missing_assets` (67-131): the required-name predicate split out of
+   `ui_validate_assets` (135-153) so one list drives both the hard fail and
+   the download retry. Required: `index.html`, `manifest.webmanifest`,
+   `sw.js`, `build.json`, `version.json`, `bundle[hash].js`,
+   `bundle[hash].css`, `workbox[hash].js`.
+2. `version_candidates` (445-465): requested build, then a bounded walk back
+   3 builds (`b11382`, `b11381`, `b11380`), then `latest`. The walk back is
+   what clears a bump the bucket has not published.
+3. `hf_download` (467-565) validates the EXTRACTED tree before stamping: on
+   missing assets it names them, wipes `DIST_DIR` and moves to the next
+   candidate. The stamp (615) is written only after a verified tree, and it
+   is keyed by the REQUESTED version (`stamp_key = bucket|VERSION`, 598) -
+   not the resolved one - so later builds reuse the fetch without re-hitting
+   the bucket.
+4. Fallback (627-637): warn and embed nothing instead of dying, and name the
+   offline escape in the message (extract a llama.cpp release archive to
+   `tools/ui/dist`).
+
+Priority order unchanged (570-574): pre-built `tools/ui/dist` beats npm beats
+bucket, so a staged tree short-circuits the whole chain and touches no
+network.
+
+Gates (`cmake -P scripts/ui-assets.cmake`, `UI_SOURCE_DIR` at an empty dir so
+priority 3 is exercised, `LLAMA_UI_GZIP=OFF`):
+- `HF_VERSION=b11383`: sha256 for `b11383` denied -> `b11382` "archive
+  verified and extracted" -> stamp `ggml-org/llama-ui|b11383` (resolved
+  `b11382`) -> "UI: embedded 70 assets".
+- `HF_VERSION=latest`: "archive from latest is missing required asset(s):
+  bundle[hash].js, bundle[hash].css, workbox[hash].js" -> dist wiped -> no
+  stamp -> "no assets available" warning -> "UI: embedded 0 assets", script
+  still returns so the build proceeds without an embedded UI.
+- Real build: `.\build-vulkan.ps1` incremental -> `[761/762]` + "Build
+  successful!" through the staged `tools/ui/dist`, zero env vars set.
+- Tree check against the predicate: `tools/ui/dist` = 70 files, complete
+  (`build.json`, `version.json`, `workbox-b3c04f83.js`, `bundle.BpZvsZVe.js`,
+  `bundle.BHySb6NS.css`); the `latest` tree = 96 files, fails on the three
+  names above.
+
+Deduped (11-19): `version_candidates` appended `latest` unconditionally, so an
+explicit `HF_VERSION=latest` asked twice and the second pass reported "local
+dist.tar.gz matches checksum". Guarded with `if(NOT "latest" IN_LIST cands)`
+so each candidate is asked once; gate now shows a single `latest` attempt.
+
+Caveat: the staged tree is `b11382` while this build is 11383, so the
+embedded UI reports b11382 in `build.json` against a 11383 binary. UI-side
+stamp only; no server route touched; not a verified run.
+
+Open question: whether upstream means `latest` to point at a newer,
+still-shippable layout. The predicate keys off b11382-era names, so it must
+follow any upstream layout change - re-locate `ui_missing_assets` before
+trusting a future bucket tree.

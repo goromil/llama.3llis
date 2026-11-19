@@ -122,3 +122,18 @@
   loops "manifest 'build.ninja' still dirty after 100 tries". A stray
   build\CMakeCache.txt (no build.ninja) exists from such a try. Needs a
   fresh configure before any -BuildDir build-sycl run.
+
+## UI assets (11-19)
+
+- tools/ui/dist staged: 70 files, the b11382 tree, complete per the
+  ui-assets predicate. Gitignored (tools/ui/.gitignore:12). Priority 1 at
+  ui-assets.cmake:570 so builds never touch the network.
+- scripts/ui-assets.cmake fix committed as of 11-19 in 1de4a7898 (+72 / -23):
+  missing-asset predicate split out, version_candidates walk back, validate
+  the extracted tree before stamping, offline escape in the warning.
+- Build gate with zero env vars: .\build-vulkan.ps1 incremental ->
+  [761/762] + "Build successful!", build-vulkan\bin linked.
+- Caveat: embedded UI reports b11382 in build.json against build 11383.
+- `$binDir/` droppings at repo root wiped 11-19 (my single-quoted-path probe
+  tree: dist 96 files from bucket latest + dist.tar.gz + stamp keyed
+  "ggml-org/llama-ui|$version"). User confirmed the delete.

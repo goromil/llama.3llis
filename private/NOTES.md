@@ -44,3 +44,25 @@ Refresh by append. Do not rewrite wholesale. Timestamp entries.
 - strdup rule (2026-11-15): no POSIX strdup in first-party code. Heap copy =
   malloc + memcpy (mtmd_stralloc in tools/mtmd, stralloc lambda in
   examples/simple-chat). Null src returns null; call sites map null to -2.
+
+## UI assets (2026-11-19)
+
+- Zero env-var rule: a build must work with nothing set in the shell. Do NOT
+  "fix" UI asset provisioning by telling the user to set HF_UI_VERSION
+  (tools/ui/CMakeLists.txt:24-25). Integrate in scripts/ui-assets.cmake
+  (version_candidates walk back + validate before stamping) or stage a
+  pre-built tree in tools/ui/dist, which is priority 1 at ui-assets.cmake:570
+  and needs no network. See FINDINGS F8.
+- tools/ui/dist is gitignored (tools/ui/.gitignore:12). Keep dist.tar.gz OUT
+  of tools/ui/dist: emit_files embeds every file found there.
+- Bucket can lag the build bump: resolve/b11383/dist.tar.gz.sha256 = 404
+  while b11382 + latest serve 302. Check with:
+  curl.exe -s -I https://huggingface.co/buckets/ggml-org/llama-ui/resolve/<v>/dist.tar.gz.sha256
+- `latest` is NOT usable: newer layout tree (96 files) without
+  bundle[hash].js/.css and workbox[hash].js. Never embed it.
+
+## Pitfalls (2026-11-19)
+
+- pwsh: '-DUI_BINARY_DIR=$binDir' single-quoted passes literal text; cmake
+  makes a `$binDir` dir at repo root. Use double quotes. Droppings live at
+  repo root as untracked `$binDir/` until cleaned.
