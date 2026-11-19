@@ -318,6 +318,36 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,       std::vector<uint64_t>({ 1, 3, 5 }));
         ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,            ple_head_offsets);
         ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,        ple_head_vocab_sizes);
+
+        // PTQ-style Hadamard fold on the routed experts: the sign vector is indexed by the absolute
+        // input dimension, so tensor parallelism has to bind each shard its own stretch of it
+        std::vector<std::string> hadamard_weight_names;
+        for (uint32_t il = 1; il < n_layer; il++) {
+            hadamard_weight_names.push_back("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight");
+            hadamard_weight_names.push_back("blk." + std::to_string(il) + ".ffn_down_exps.weight");
+        }
+
+        std::vector<const char *> hadamard_name_ptrs;
+        hadamard_name_ptrs.reserve(hadamard_weight_names.size());
+        for (const std::string & name : hadamard_weight_names) {
+            hadamard_name_ptrs.push_back(name.c_str());
+        }
+
+        std::vector<int32_t> hadamard_sign_values;
+        for (const uint32_t width : { n_embd, n_ff }) {
+            for (uint32_t i = 0; i < width; i++) {
+                hadamard_sign_values.push_back(((i/32 + i) % 2) ? -1 : 1);
+            }
+        }
+
+        gguf_set_val_u32(ms.gguf_ctx, "prism.hadamard.version",   uint32_t(1));
+        gguf_set_val_u32(ms.gguf_ctx, "prism.hadamard.block_size", uint32_t(128));
+        gguf_set_val_str(ms.gguf_ctx, "prism.hadamard.transform",  "normalized-sylvester-walsh-hadamard");
+        gguf_set_val_str(ms.gguf_ctx, "prism.hadamard.axis",       "input-last-dimension");
+        gguf_set_val_str(ms.gguf_ctx, "prism.hadamard.sign_mode",  "explicit");
+        gguf_set_arr_str(ms.gguf_ctx, "prism.hadamard.weight_names", hadamard_name_ptrs.data(), hadamard_name_ptrs.size());
+        gguf_set_arr_data(ms.gguf_ctx, "prism.hadamard.sign_widths", GGUF_TYPE_INT32, std::vector<int32_t>({ (int32_t) n_embd, (int32_t) n_ff }).data(), 2);
+        gguf_set_arr_data(ms.gguf_ctx, "prism.hadamard.sign_values", GGUF_TYPE_INT32, hadamard_sign_values.data(), hadamard_sign_values.size());
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused

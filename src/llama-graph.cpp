@@ -1539,6 +1539,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
                     cur_mm = ggml_reshape_4d(ctx0, x, t.perm_hd*t.perm_nk*t.perm_rep, ne1, ne2, ne3);
                 }
                 if (t.signs) {
+                    // signs are indexed by the absolute input dimension, so they must span the operand being transformed
+                    GGML_ASSERT(t.signs->ne[0] == cur_mm->ne[0]);
                     cur_mm = ggml_mul(ctx0, cur_mm, t.signs);
                 }
                 cur_mm = llama_mul_mat_hadamard(ctx0, cur_mm, t.rot);
@@ -1603,6 +1605,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                     cur_mm = ggml_reshape_4d(ctx0, x, t.perm_hd*t.perm_nk*t.perm_rep, ne1, ne2, ne3);
                 }
                 if (t.signs) {
+                    // signs are indexed by the absolute input dimension, so they must span the operand being transformed
+                    GGML_ASSERT(t.signs->ne[0] == cur_mm->ne[0]);
                     cur_mm = ggml_mul(ctx0, cur_mm, t.signs);
                 }
                 cur_mm = llama_mul_mat_hadamard(ctx0, cur_mm, t.rot);
