@@ -9,6 +9,7 @@
 #include "llama-model.h"
 #include "llama-vocab.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -205,6 +206,55 @@ void llama_model_saver::add_kv_from_model() {
         }
         add_kv(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, tensor_names);
         gguf_set_arr_data(gguf_ctx, llm_kv(LLM_KV_GENERAL_TENSOR_EXTRA_PREC_A4).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
+    }
+    // the Hadamard fold metadata travels with the file, the rotation and sign tensors are rebuilt on load
+    if (!model->hadamard_weight_blocks.empty() || !model->hadamard_inverse_blocks.empty()) {
+        const uint32_t block_size = !model->hadamard_weight_blocks.empty()
+            ? model->hadamard_weight_blocks.begin()->second
+            : model->hadamard_inverse_blocks.begin()->second;
+
+        const auto collect = [&](const std::unordered_map<std::string, uint32_t> & blocks) {
+            std::vector<std::string> names;
+            names.reserve(blocks.size());
+            for (const auto & [name, size] : blocks) {
+                GGML_ASSERT(size == block_size);
+                names.push_back(name);
+            }
+            std::sort(names.begin(), names.end());
+            return names;
+        };
+
+        std::vector<std::string> weight_names  = collect(model->hadamard_weight_blocks);
+        std::vector<std::string> inverse_names = collect(model->hadamard_inverse_blocks);
+
+        std::vector<const char *> weight_ptrs;
+        std::vector<const char *> inverse_ptrs;
+        for (const std::string & name : weight_names) {
+            weight_ptrs.push_back(name.c_str());
+        }
+        for (const std::string & name : inverse_names) {
+            inverse_ptrs.push_back(name.c_str());
+        }
+
+        std::vector<int32_t> sign_widths;
+        std::vector<int32_t> sign_values;
+        for (const auto & [width, values] : model->hadamard_sign_data) {
+            sign_widths.push_back((int32_t) width);
+            sign_values.insert(sign_values.end(), values.begin(), values.end());
+        }
+
+        gguf_set_val_u32(gguf_ctx, "prism.hadamard.version",    (uint32_t) 1);
+        gguf_set_val_u32(gguf_ctx, "prism.hadamard.block_size", block_size);
+        gguf_set_val_str(gguf_ctx, "prism.hadamard.transform",  "normalized-sylvester-walsh-hadamard");
+        gguf_set_val_str(gguf_ctx, "prism.hadamard.axis",       "input-last-dimension");
+        gguf_set_val_str(gguf_ctx, "prism.hadamard.sign_mode",  sign_widths.empty() ? "identity" : "explicit");
+        gguf_set_arr_str(gguf_ctx, "prism.hadamard.weight_names", weight_ptrs.data(), weight_ptrs.size());
+        gguf_set_arr_data(gguf_ctx, "prism.hadamard.sign_widths", GGUF_TYPE_INT32, sign_widths.data(), sign_widths.size());
+        gguf_set_arr_data(gguf_ctx, "prism.hadamard.sign_values", GGUF_TYPE_INT32, sign_values.data(), sign_values.size());
+        if (!inverse_ptrs.empty()) {
+            gguf_set_arr_str(gguf_ctx, "prism.hadamard.inverse_weight_names", inverse_ptrs.data(), inverse_ptrs.size());
+        }
+        gguf_set_val_bool(gguf_ctx, "prism.hadamard.gdn_v_grouped", model->hadamard_gdn_v_grouped);
     }
     // add_kv(LLM_KV_GENERAL_AUTHOR,                    ???);
     // add_kv(LLM_KV_GENERAL_VERSION,                   ???);
