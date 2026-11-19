@@ -61,11 +61,13 @@ function(mime_from_ext name out_var)
     set(${out_var} "${m}" PARENT_SCOPE)
 endfunction()
 
-# Fail when a dist tree is present but is missing files the UI needs at
-# runtime; catches truncated/stale asset trees early with a useful message.
-function(ui_validate_assets files in_dir)
+# Names of required assets absent from ${files}; empty when the tree is
+# complete. The UI needs these at runtime, so a truncated or skewed tree
+# must never be treated as usable.
+function(ui_missing_assets files out_var)
     list(LENGTH files n_assets)
     if(n_assets EQUAL 0)
+        set(${out_var} "" PARENT_SCOPE)
         return()
     endif()
 
@@ -125,20 +127,29 @@ function(ui_validate_assets files in_dir)
         list(APPEND missing "workbox[hash].js")
     endif()
 
-    if(missing)
-        set(listing "")
-        foreach(f ${files})
-            string(APPEND listing "    ${f}\n")
-        endforeach()
-        set(missing_list "")
-        foreach(m ${missing})
-            string(APPEND missing_list "    ${m}\n")
-        endforeach()
-        message(FATAL_ERROR
-            "UI: current asset files:\n${listing}"
-            "UI: missing required asset(s):\n${missing_list}"
-            "UI: hint: try cleaning your build directory: ${in_dir}")
+    set(${out_var} "${missing}" PARENT_SCOPE)
+endfunction()
+
+# Fail when a dist tree is missing files the UI needs at runtime, with a
+# listing of what is on disk.
+function(ui_validate_assets files in_dir)
+    ui_missing_assets("${files}" missing)
+    if(NOT missing)
+        return()
     endif()
+
+    set(listing "")
+    foreach(f ${files})
+        string(APPEND listing "    ${f}\n")
+    endforeach()
+    set(missing_list "")
+    foreach(m ${missing})
+        string(APPEND missing_list "    ${m}\n")
+    endforeach()
+    message(FATAL_ERROR
+        "UI: current asset files:\n${listing}"
+        "UI: missing required asset(s):\n${missing_list}"
+        "UI: hint: try cleaning your build directory: ${in_dir}")
 endfunction()
 
 # Generate ui.cpp/ui.h embedding every file of ${dist_dir} (empty table when
@@ -428,6 +439,33 @@ function(resolve_version out_var)
     set(${out_var} "" PARENT_SCOPE)
 endfunction()
 
+# Candidate versions, newest first: the requested build, a bounded walk back
+# over previous builds (the bucket can be missing a build bump), then the
+# bucket's latest pointer.
+function(version_candidates version out_var)
+    set(cands "")
+
+    if(NOT "${version}" STREQUAL "")
+        list(APPEND cands "${version}")
+
+        if(version MATCHES "^b([0-9]+)$")
+            math(EXPR n "${CMAKE_MATCH_1} - 1")
+            set(depth 3)
+            while(depth GREATER 0 AND n GREATER 0)
+                list(APPEND cands "b${n}")
+                math(EXPR n "${n} - 1")
+                math(EXPR depth "${depth} - 1")
+            endwhile()
+        endif()
+    endif()
+
+    if(NOT "latest" IN_LIST cands)
+        list(APPEND cands "latest")
+    endif()
+
+    set(${out_var} ${cands} PARENT_SCOPE)
+endfunction()
+
 function(hf_download version out_var out_resolved)
     set(${out_var}      FALSE PARENT_SCOPE)
     set(${out_resolved} ""    PARENT_SCOPE)
@@ -440,11 +478,7 @@ function(hf_download version out_var out_resolved)
         list(APPEND auth_headers "HTTPHEADER" "Authorization: Bearer $ENV{HF_TOKEN}")
     endif()
 
-    set(candidates "")
-    if(NOT "${version}" STREQUAL "")
-        list(APPEND candidates "${version}")
-    endif()
-    list(APPEND candidates "latest")
+    version_candidates("${version}" candidates)
 
     foreach(resolved ${candidates})
         set(base "https://huggingface.co/buckets/${HF_BUCKET}/resolve/${resolved}")
@@ -505,8 +539,23 @@ function(hf_download version out_var out_resolved)
 
         file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${DIST_DIR}")
 
-        if(NOT EXISTS "${DIST_DIR}/index.html")
-            message(STATUS "UI: archive from ${resolved} is missing required assets")
+        # Validate before stamping: an unusable tree must not leave a stamp
+        # behind, or later builds reuse it and die at embedding time.
+        set(assets "")
+        if(EXISTS "${DIST_DIR}/index.html")
+            file(GLOB_RECURSE assets
+                LIST_DIRECTORIES false
+                RELATIVE "${DIST_DIR}"
+                "${DIST_DIR}/*")
+            list(FILTER assets EXCLUDE REGEX "^_gzip/")
+            list(SORT assets)
+        endif()
+
+        ui_missing_assets("${assets}" missing)
+        if(missing)
+            string(REPLACE ";" ", " missing_joined "${missing}")
+            message(STATUS "UI: archive from ${resolved} is missing required asset(s): ${missing_joined}")
+            file(REMOVE_RECURSE "${DIST_DIR}")
             continue()
         endif()
 
