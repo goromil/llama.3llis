@@ -1,5 +1,9 @@
 #include "ggml-vulkan-common.h"
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace {
 inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
     return os << static_cast<VkBuffer>(buffer);
@@ -4427,6 +4431,14 @@ vk_device ggml_vk_get_device(size_t idx) {
 #endif
             } else if (strcmp(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME, properties.extensionName) == 0) {
                 internally_sync_support = true;
+            } else if (strcmp(
+#if defined(_WIN32)
+                       "VK_KHR_external_semaphore_win32",
+#else
+                       "VK_KHR_external_semaphore_fd",
+#endif
+                       properties.extensionName) == 0) {
+                device->external_semaphore_present = true;
             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
                 device->device_fault = true;
             }
@@ -4600,6 +4612,26 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
 
+        if (device->external_semaphore_present) {
+#if defined(_WIN32)
+            const vk::ExternalSemaphoreHandleTypeFlagBits ht = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32;
+#else
+            const vk::ExternalSemaphoreHandleTypeFlagBits ht = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd;
+#endif
+            const vk::SemaphoreTypeCreateInfo ar_timeline_ci{ vk::SemaphoreType::eTimeline, 0 };
+            vk::PhysicalDeviceExternalSemaphoreInfo ar_sema_info{};
+            ar_sema_info.handleType = ht;
+            ar_sema_info.setPNext(&ar_timeline_ci);
+            const vk::ExternalSemaphoreProperties ar_sema_props =
+                device->physical_device.getExternalSemaphoreProperties(ar_sema_info);
+            const vk::ExternalSemaphoreFeatureFlags feats = ar_sema_props.externalSemaphoreFeatures;
+            if ((feats & vk::ExternalSemaphoreFeatureFlagBits::eExportable) &&
+                (feats & vk::ExternalSemaphoreFeatureFlagBits::eImportable)) {
+                device->external_semaphore = true;
+                device->external_semaphore_handle_type = ht;
+            }
+        }
+
         device->max_workgroup_size_log2 = uint32_t(log2f(float(device->properties.limits.maxComputeWorkGroupInvocations)));
 
         std::vector<vk::QueueFamilyProperties> queue_family_props = device->physical_device.getQueueFamilyProperties();
@@ -4771,6 +4803,12 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         if (device->external_memory_host) {
             device_extensions.push_back("VK_EXT_external_memory_host");
+        }
+
+        if (device->external_semaphore) {
+            device_extensions.push_back(device->external_semaphore_handle_type ==
+                                                vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32 ?
+                                                "VK_KHR_external_semaphore_win32" : "VK_KHR_external_semaphore_fd");
         }
 
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -13305,6 +13343,87 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_set_idx = 0;
 }
 
+static void ggml_vk_destroy_ar_pairs(ggml_backend_vk_context * ctx) {
+    for (auto & pair : ctx->ar_pairs) {
+        ctx->device->device.destroySemaphore(pair.ready_dst);
+        ctx->device->device.destroySemaphore(pair.free_dst);
+        pair.src_dev->device.destroySemaphore(pair.ready_src);
+        pair.src_dev->device.destroySemaphore(pair.free_src);
+        for (auto & sem : pair.ready_src_bin) { pair.src_dev->device.destroySemaphore(sem); }
+        for (auto & sem : pair.free_src_bin)  { pair.src_dev->device.destroySemaphore(sem); }
+        for (auto & sem : pair.ready_dst_bin) { ctx->device->device.destroySemaphore(sem); }
+        for (auto & sem : pair.free_dst_bin)  { ctx->device->device.destroySemaphore(sem); }
+        ggml_vk_destroy_buffer(pair.dst_buf);
+        ggml_vk_destroy_buffer(pair.src_buf);
+        if (pair.host_raw != nullptr) {
+            ggml_aligned_free(pair.host_raw, pair.size + pair.align);
+        }
+    }
+    ctx->ar_pairs.clear();
+}
+
+static vk::Semaphore ggml_vk_create_exported_timeline_semaphore(vk_device dev,
+                                                                vk::ExternalSemaphoreHandleTypeFlagBits ht) {
+    vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+    vk::ExportSemaphoreCreateInfo eci{};
+    eci.handleTypes = ht;
+    eci.setPNext(&tci);
+    vk::SemaphoreCreateInfo ci{};
+    ci.setPNext(&eci);
+    return dev->device.createSemaphore(ci);
+}
+
+static vk::Semaphore ggml_vk_create_exported_binary_semaphore(vk_device dev,
+                                                              vk::ExternalSemaphoreHandleTypeFlagBits ht) {
+    vk::ExportSemaphoreCreateInfo eci{};
+    eci.handleTypes = ht;
+    vk::SemaphoreCreateInfo ci{};
+    ci.setPNext(&eci);
+    return dev->device.createSemaphore(ci);
+}
+
+// Export src_sem from src_dev and bind it to a new semaphore on dst_dev.
+static bool ggml_vk_import_semaphore(vk_device src_dev, vk_device dst_dev, vk::Semaphore src_sem,
+                                              vk::ExternalSemaphoreHandleTypeFlagBits ht, vk::Semaphore & imported,
+                                              bool timeline) {
+    vk::SemaphoreCreateInfo ci{};
+    vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+    if (timeline) {
+        ci.setPNext(&tci);
+    }
+    try {
+        imported = dst_dev->device.createSemaphore(ci);
+#if defined(_WIN32)
+        vk::SemaphoreGetWin32HandleInfoKHR gi{};
+        gi.semaphore  = src_sem;
+        gi.handleType = ht;
+        const HANDLE handle = src_dev->device.getSemaphoreWin32HandleKHR(gi);
+        vk::ImportSemaphoreWin32HandleInfoKHR ii{};
+        ii.semaphore  = imported;
+        ii.handleType = ht;
+        ii.handle     = handle;
+        dst_dev->device.importSemaphoreWin32HandleKHR(ii);
+        // The import copies the handle, so the app keeps ownership of it.
+        CloseHandle(handle);
+#else
+        vk::SemaphoreGetFdInfoKHR gi{};
+        gi.semaphore  = src_sem;
+        gi.handleType = ht;
+        const int fd = src_dev->device.getSemaphoreFdKHR(gi);
+        vk::ImportSemaphoreFdInfoKHR ii{};
+        ii.semaphore  = imported;
+        ii.handleType = ht;
+        ii.fd         = fd;
+        dst_dev->device.importSemaphoreFdKHR(ii);
+        // The import copies the fd, so the app keeps ownership of it.
+        close(fd);
+#endif
+    } catch (const vk::SystemError &) {
+        return false;
+    }
+    return true;
+}
+
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
     // discard any unsubmitted command buffers
@@ -13319,6 +13438,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
     ggml_vk_destroy_buffer(ctx->sync_staging);
+
+    ggml_vk_destroy_ar_pairs(ctx);
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
@@ -13744,6 +13865,178 @@ static void ggml_backend_vk_get_tensor_async(ggml_backend_t backend, const ggml_
     ggml_backend_vk_get_tensor_2d_async(backend, tensor, data, offset, size, 1, size, size);
 }
 
+// Host pages usable as a buffer on both devices, aligned for VK_EXT_external_memory_host.
+#if 0  // retired: superseded by ggml_vk_get_ar_pair
+static vk_buffer ggml_vk_get_ar_staging_src_unused(ggml_backend_vk_context * ctx, ggml_backend_vk_context * ctx_src,
+                                            vk_device src_dev, size_t nbytes) {
+    const size_t align = std::max(ctx->device->min_imported_host_pointer_alignment,
+                                  src_dev->min_imported_host_pointer_alignment);
+    if (align == 0) {
+        return nullptr;
+    }
+    const size_t size = (nbytes + align - 1) / align * align;
+
+    if (ctx->ar_host == nullptr || ctx->ar_host_size < size || ctx->ar_host_align < align) {
+        // The old pages may still be read by either device.
+        ggml_vk_synchronize(ctx);
+        ggml_vk_synchronize(ctx_src);
+
+        ggml_vk_destroy_buffer(ctx->ar_host_buf);
+        for (auto & entry : ctx->ar_host_buf_src) {
+            ggml_vk_destroy_buffer(entry.second);
+        }
+        ctx->ar_host_buf_src.clear();
+        if (ctx->ar_host_raw != nullptr) {
+            ggml_aligned_free(ctx->ar_host_raw, ctx->ar_host_size + ctx->ar_host_align);
+        }
+        ctx->ar_host = nullptr;
+
+        const size_t raw_size = size + align;
+        uint8_t * raw = (uint8_t *) ggml_aligned_malloc(raw_size);
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        ctx->ar_host_raw  = raw;
+        ctx->ar_host      = raw + (align - ((uintptr_t) raw & (align - 1)));
+        ctx->ar_host_size = size;
+        ctx->ar_host_align = align;
+
+        ctx->ar_host_buf = ggml_vk_buffer_from_host_ptr(ctx->device, ctx->ar_host, size);
+        if (ctx->ar_host_buf == nullptr) {
+            return nullptr;
+        }
+    }
+
+    for (auto & entry : ctx->ar_host_buf_src) {
+        if (entry.first == src_dev) {
+            return entry.second;
+        }
+    }
+    vk_buffer staging = ggml_vk_buffer_from_host_ptr(src_dev, ctx->ar_host, ctx->ar_host_size);
+    if (staging == nullptr) {
+        return nullptr;
+    }
+    ctx->ar_host_buf_src.push_back({ src_dev, staging });
+    return staging;
+}
+#endif
+
+// Host pages imported on both devices plus a pair of timeline semaphores shared across
+// devices, aligned for VK_EXT_external_memory_host. Returns nullptr where the platform
+// cannot share semaphores, so the caller falls back to the blocking copy.
+static vk_ar_pair * ggml_vk_get_ar_pair(ggml_backend_vk_context * ctx, ggml_backend_vk_context * ctx_src,
+                                        vk_device src_dev, size_t nbytes) {
+    // Off by default: the shared timeline payload stalls on some drivers.
+    if (!getenv("GGML_VK_AR_EXT_SEMA")) {
+        return nullptr;
+    }
+    // Modes 0-3 were bisection probes that drop waits and race by design; only
+    // the mode 4 binary ring is correct, other modes fall back to the stock path.
+    if (!(getenv("GGML_VK_AR_MODE") && atoi(getenv("GGML_VK_AR_MODE")) == 4)) {
+        return nullptr;
+    }
+    for (auto & pair : ctx->ar_pairs) {
+        if (pair.src_dev == src_dev && pair.slot_size >= nbytes) {
+            return &pair;
+        }
+    }
+    if (!ctx->device->external_semaphore || !src_dev->external_semaphore ||
+        ctx->device->external_semaphore_handle_type != src_dev->external_semaphore_handle_type) {
+        return nullptr;
+    }
+    const size_t align = std::max(ctx->device->min_imported_host_pointer_alignment,
+                                  src_dev->min_imported_host_pointer_alignment);
+    if (align == 0) {
+        return nullptr;
+    }
+    uint64_t ring = GGML_VK_AR_RING;
+    if (getenv("GGML_VK_AR_RING")) {
+        const int r = atoi(getenv("GGML_VK_AR_RING"));
+        if (r > 0 && r < 64) {
+            ring = r;
+        }
+    }
+    // One staging region per slot, so a slot is never rewritten before its read-out.
+    const size_t slot_size = (nbytes + align - 1) / align * align;
+    const size_t size = slot_size * ring;
+
+    // The old pages may still be read by either device.
+    ggml_vk_synchronize(ctx);
+    ggml_vk_synchronize(ctx_src);
+    ggml_vk_destroy_ar_pairs(ctx);
+
+    const size_t raw_size = size + align;
+    uint8_t * raw = (uint8_t *) ggml_aligned_malloc(raw_size);
+    if (raw == nullptr) {
+        return nullptr;
+    }
+
+    vk_ar_pair pair;
+    pair.src_dev   = src_dev;
+    pair.align     = align;
+    pair.slot_size = slot_size;
+    pair.size      = size;
+    pair.ring      = ring;
+    pair.host_raw  = raw;
+    pair.host      = raw + (align - ((uintptr_t) raw & (align - 1)));
+
+    pair.dst_buf = ggml_vk_buffer_from_host_ptr(ctx->device, pair.host, size);
+    pair.src_buf = ggml_vk_buffer_from_host_ptr(src_dev, pair.host, size);
+    if (pair.dst_buf == nullptr || pair.src_buf == nullptr) {
+        ggml_aligned_free(raw, raw_size);
+        return nullptr;
+    }
+
+    const vk::ExternalSemaphoreHandleTypeFlagBits ht = ctx->device->external_semaphore_handle_type;
+
+    pair.ready_src = ggml_vk_create_exported_timeline_semaphore(src_dev, ht);
+    if (!ggml_vk_import_semaphore(src_dev, ctx->device, pair.ready_src, ht, pair.ready_dst, true)) {
+        src_dev->device.destroySemaphore(pair.ready_src);
+        ggml_aligned_free(raw, raw_size);
+        return nullptr;
+    }
+    pair.free_dst = ggml_vk_create_exported_timeline_semaphore(ctx->device, ht);
+    if (!ggml_vk_import_semaphore(ctx->device, src_dev, pair.free_dst, ht, pair.free_src, true)) {
+        ctx->device->device.destroySemaphore(pair.free_dst);
+        src_dev->device.destroySemaphore(pair.ready_src);
+        ctx->device->device.destroySemaphore(pair.ready_dst);
+        ggml_aligned_free(raw, raw_size);
+        return nullptr;
+    }
+
+    if (getenv("GGML_VK_AR_DEBUG")) {
+        fprintf(stderr, "%s: ar pair ring=%llu size=%zu\n", __func__, (unsigned long long) pair.ring, size);
+    }
+    pair.ready_src_bin.resize(pair.ring);
+    pair.ready_dst_bin.resize(pair.ring);
+    pair.free_dst_bin.resize(pair.ring);
+    pair.free_src_bin.resize(pair.ring);
+    bool ok = true;
+    for (uint64_t slot = 0; slot < pair.ring && ok; slot++) {
+        pair.ready_src_bin[slot] = ggml_vk_create_exported_binary_semaphore(src_dev, ht);
+        pair.free_dst_bin[slot]  = ggml_vk_create_exported_binary_semaphore(ctx->device, ht);
+        ok = ggml_vk_import_semaphore(src_dev, ctx->device, pair.ready_src_bin[slot], ht, pair.ready_dst_bin[slot], false) &&
+             ggml_vk_import_semaphore(ctx->device, src_dev, pair.free_dst_bin[slot], ht, pair.free_src_bin[slot], false);
+    }
+    if (!ok) {
+        for (auto & sem : pair.ready_src_bin) { src_dev->device.destroySemaphore(sem); }
+        for (auto & sem : pair.free_src_bin)  { src_dev->device.destroySemaphore(sem); }
+        for (auto & sem : pair.ready_dst_bin) { ctx->device->device.destroySemaphore(sem); }
+        for (auto & sem : pair.free_dst_bin)  { ctx->device->device.destroySemaphore(sem); }
+        ctx->device->device.destroySemaphore(pair.free_dst);
+        src_dev->device.destroySemaphore(pair.free_src);
+        ctx->device->device.destroySemaphore(pair.ready_dst);
+        src_dev->device.destroySemaphore(pair.ready_src);
+        ggml_vk_destroy_buffer(pair.dst_buf);
+        ggml_vk_destroy_buffer(pair.src_buf);
+        ggml_aligned_free(raw, raw_size);
+        return nullptr;
+    }
+
+    ctx->ar_pairs.push_back(std::move(pair));
+    return &ctx->ar_pairs.back();
+}
+
 static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_backend_vk_cpy_tensor_async(" << src << " -> " << dst << ", size=" << ggml_nbytes(src) << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend_dst->context;
@@ -13763,9 +14056,89 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     if (ggml_backend_buffer_is_vk(src->buffer)) {
         ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *)src->buffer->context;
 
-        // Async copy only works within the same device
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
-            return false;
+            // Cross-device: move over host pages imported on both devices, chained with
+            // timeline semaphores. Neither queue is drained, so both GPUs keep computing
+            // while the partial moves.
+            ggml_backend_vk_context * ctx_src = (ggml_backend_vk_context *)backend_src->context;
+            vk_device src_dev = src_buf_ctx->dev_buffer->device;
+            vk_buffer src_buf = src_buf_ctx->dev_buffer;
+            const size_t nbytes = ggml_nbytes(src);
+            const size_t src_off = vk_tensor_offset(src) + src->view_offs;
+            const size_t dst_off = vk_tensor_offset(dst) + dst->view_offs;
+
+            vk_ar_pair * pair = ggml_vk_get_ar_pair(ctx, ctx_src, src_dev, nbytes);
+            if (pair == nullptr) {
+                return false;
+            }
+
+            // The partial must be queued before it is read: submit the src backend as-is.
+            vk_context pending_src = ggml_vk_get_compute_ctx(ctx_src);
+            ggml_vk_ctx_end(pending_src);
+            ggml_vk_submit(pending_src, {});
+            ctx_src->submit_pending = true;
+            ctx_src->compute_ctx.reset();
+
+            // GGML_VK_AR_MODE bisection: 1 drops both waits, 2 keeps only the src wait,
+            // 3 keeps only the dst wait, 4 pings binary external semaphores instead of
+            // timeline payloads. Used to find which imported-payload wait stalls.
+            const int ar_mode = getenv("GGML_VK_AR_MODE") ? atoi(getenv("GGML_VK_AR_MODE")) : 0;
+
+            // src -> staging on the src compute queue. free_src is the same payload as free_dst:
+            // it holds the slot until the previous write-in has consumed it. ready_src is exported
+            // here, ready_dst is the same payload imported on the dst device.
+            vk_context cpy_src = ggml_vk_create_context(ctx_src, ctx_src->compute_cmd_pool);
+            ggml_vk_ctx_begin(src_dev, cpy_src);
+            const uint64_t ar_idx = pair->ar_idx;
+            const uint64_t slot = ar_idx % pair->ring;
+
+            if (ar_mode == 4 && pair->ready_src_bin.empty()) {
+                return false;
+            }
+
+            if (ar_mode == 4) {
+                if (getenv("GGML_VK_AR_DEBUG")) {
+                    fprintf(stderr, "%s: ar copy idx=%llu slot=%llu\n", __func__,
+                            (unsigned long long) ar_idx, (unsigned long long) slot);
+                }
+                if (ar_idx >= pair->ring) {
+                    cpy_src->s->wait_semaphores.push_back({ pair->free_src_bin[slot], 0 });
+                }
+            } else if (ar_mode != 1 && ar_mode != 3) {
+                cpy_src->s->wait_semaphores.push_back({ pair->free_src, pair->free_value });
+            }
+            ggml_vk_buffer_copy_async(cpy_src, pair->src_buf, slot * pair->slot_size, src_buf, src_off, nbytes);
+            ggml_vk_ctx_end(cpy_src);
+            if (ar_mode == 4) {
+                cpy_src->seqs.back().back().signal_semaphores.push_back({ pair->ready_src_bin[slot], 0 });
+            } else {
+                pair->ready_value++;
+                cpy_src->seqs.back().back().signal_semaphores.push_back({ pair->ready_src, pair->ready_value });
+            }
+            ggml_vk_submit(cpy_src, {});
+
+            // staging -> dst on the dst compute queue: the graph compute that follows is
+            // submitted later, so it lands behind this write. free_dst tells the next
+            // write-out the slot is reusable.
+            vk_context cpy_dst = ggml_vk_create_context(ctx, ctx->compute_cmd_pool);
+            ggml_vk_ctx_begin(ctx->device, cpy_dst);
+            if (ar_mode == 4) {
+                cpy_dst->s->wait_semaphores.push_back({ pair->ready_dst_bin[slot], 0 });
+            } else if (ar_mode != 1 && ar_mode != 2) {
+                cpy_dst->s->wait_semaphores.push_back({ pair->ready_dst, pair->ready_value });
+            }
+            ggml_vk_buffer_copy_async(cpy_dst, dst_buf, dst_off, pair->dst_buf, slot * pair->slot_size, nbytes);
+            ggml_vk_ctx_end(cpy_dst);
+            if (ar_mode == 4) {
+                cpy_dst->seqs.back().back().signal_semaphores.push_back({ pair->free_dst_bin[slot], 0 });
+                pair->ar_idx++;
+            } else {
+                pair->free_value++;
+                cpy_dst->seqs.back().back().signal_semaphores.push_back({ pair->free_dst, pair->free_value });
+            }
+            ggml_vk_submit(cpy_dst, {});
+            ctx->submit_pending = true;
+            return true;
         }
 
         vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);

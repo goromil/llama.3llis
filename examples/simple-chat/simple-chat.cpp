@@ -1,6 +1,7 @@
 #include "llama.h"
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -154,6 +155,14 @@ int main(int argc, char ** argv) {
         return response;
     };
 
+    auto stralloc = [](const std::string & s) {
+        char * dst = (char *) malloc(s.size() + 1);
+        if (dst) {
+            memcpy(dst, s.c_str(), s.size() + 1);
+        }
+        return dst;
+    };
+
     std::vector<llama_chat_message> messages;
     std::vector<char> formatted(llama_n_ctx(ctx));
     int prev_len = 0;
@@ -170,7 +179,7 @@ int main(int argc, char ** argv) {
         const char * tmpl = llama_model_chat_template(model, /* name */ nullptr);
 
         // add the user input to the message list and format it
-        messages.push_back({"user", strdup(user.c_str())});
+        messages.push_back({"user", stralloc(user)});
         int new_len = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, formatted.data(), formatted.size());
         if (new_len > (int)formatted.size()) {
             formatted.resize(new_len);
@@ -190,7 +199,7 @@ int main(int argc, char ** argv) {
         printf("\n\033[0m");
 
         // add the response to the messages
-        messages.push_back({"assistant", strdup(response.c_str())});
+        messages.push_back({"assistant", stralloc(response)});
         prev_len = llama_chat_apply_template(tmpl, messages.data(), messages.size(), false, nullptr, 0);
         if (prev_len < 0) {
             fprintf(stderr, "failed to apply the chat template\n");

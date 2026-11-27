@@ -981,6 +981,24 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
 }
 
 // checks if the weight tensor can be used with the specified buffer type and device
+// trellis weights stay on the device: keeping --cpu-moe working for them would move
+// the experts off the GPU and slow decode, and the flag is ignored for them the way
+// Vulkan does it, so a config keeps working when llama is swapped between builds
+static bool is_trellis_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
 
@@ -1308,6 +1326,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
+                    if (overrides->buft == ggml_backend_cpu_buffer_type() && is_trellis_type(t_meta->type)) {
+                        static std::once_flag once_trellis;
+                        std::call_once(once_trellis, [] {
+                            LLAMA_LOG_INFO("%s: tensor overrides to CPU are ignored for trellis tensors\n", __func__);
+                        });
+                        continue;
+                    }
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);

@@ -151,6 +151,14 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_
 
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(ggml_backend_dev_t dev);
 
+static void ggml_backend_meta_check_split_ne(const ggml_tensor * tensor, int64_t ne, int64_t blck_size) {
+    if (ne % blck_size != 0) {
+        GGML_LOG_ERROR("%s: %s: split extent %lld not aligned to %s block size %lld\n",
+                __func__, tensor->name, (long long) ne, ggml_type_name(tensor->type), (long long) blck_size);
+        GGML_ABORT("unaligned tensor split");
+    }
+}
+
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -1185,6 +1193,106 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
     return ggml_backend_meta_get_split_state(buf_ctx->get_simple_tensor_container(tensor), tensor, assume_sync);
 }
 
+// an operand replicated in full on every device that takes part in an elementwise op with an operand
+// split along an axis is computed between the device's slice and the matching window of the local copy,
+// so that the replicated data lines up with the slice instead of starting at the tensor's prefix.
+// See handle_bin_bcast, which lets the result inherit the split operand's state in these cases.
+static ggml_tensor * ggml_backend_meta_bin_bcast_window(ggml_backend_meta_simple_tensor_container & stc,
+        const ggml_tensor * tensor, int i, size_t j, size_t n_bufs) {
+    if (i > 1) {
+        return nullptr; // only the src0/src1 pair takes part in the elementwise op
+    }
+
+    switch (tensor->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            break;
+        default:
+            return nullptr;
+    }
+
+    const ggml_tensor * src_mirror = tensor->src[i];
+    const ggml_tensor * src_split  = tensor->src[1 - i];
+
+    if (src_split == nullptr || src_split->buffer == nullptr || !ggml_backend_buffer_is_meta(src_split->buffer)) {
+        return nullptr;
+    }
+
+    const ggml_backend_meta_split_state ss_mirror = ggml_backend_meta_get_split_state(src_mirror, /*assume_sync =*/ true);
+    const ggml_backend_meta_split_state ss_split  = ggml_backend_meta_get_split_state(src_split,  /*assume_sync =*/ true);
+
+    const int axis = ss_split.axis;
+    if (ss_mirror.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || axis < 0 || axis >= GGML_MAX_DIMS ||
+            src_mirror->ne[axis] != src_split->ne[axis]) {
+        return nullptr; // broadcast operands need no window, their local copy is already aligned
+    }
+
+    // find this device's interval in the split layout, see ggml_backend_meta_split_state::n_segments
+    int64_t lo     = 0;
+    int64_t extent = 0;
+    int64_t off    = 0;
+    size_t  n_runs = 0;
+    for (size_t s = 0; s < ss_split.n_segments; s++) {
+        for (uint32_t r = 0; r < ss_split.nr[s]; r++) {
+            for (size_t d = 0; d < n_bufs; d++) {
+                const int64_t ne_d = ss_split.ne[s*n_bufs + d];
+                if (d == j && (extent == 0 || lo + extent != off)) {
+                    GGML_ASSERT(extent == 0);
+                    lo = off;
+                    n_runs++;
+                }
+                if (d == j) {
+                    extent += ne_d;
+                }
+                off += ne_d;
+            }
+        }
+    }
+    if (n_runs > 1) {
+        GGML_ABORT("%s: the split of %s along axis %d is not contiguous on device %zu, so the replicated"
+                " operand %s cannot be windowed\n", __func__, src_split->name, axis, j, src_mirror->name);
+    }
+    if (extent == 0 || extent == src_mirror->ne[axis]) {
+        return nullptr; // nothing to window
+    }
+
+    ggml_tensor * src_ij = ggml_backend_meta_buffer_simple_tensor(src_mirror, j);
+    if (src_ij == nullptr || src_ij->buffer == nullptr) {
+        return nullptr;
+    }
+    GGML_ASSERT(extent <= src_ij->ne[axis] && lo + extent <= src_ij->ne[axis]);
+
+    int64_t ne[GGML_MAX_DIMS];
+    size_t  nb[GGML_MAX_DIMS];
+    for (size_t k = 0; k < GGML_MAX_DIMS; k++) {
+        ne[k] = src_ij->ne[k];
+        nb[k] = src_ij->nb[k];
+    }
+    ne[axis] = extent;
+    for (size_t k = 0; k < GGML_MAX_DIMS; k++) {
+        if (src_ij->nb[k] > src_ij->nb[axis]) {
+            nb[k] = src_ij->nb[k] * extent/src_ij->ne[axis];
+        }
+    }
+
+    ggml_tensor * ret = ggml_new_tensor(stc.ctxs[j].get(), src_mirror->type, GGML_MAX_DIMS, ne);
+    for (size_t k = 0; k < GGML_MAX_DIMS; k++) {
+        ret->nb[k] = nb[k];
+    }
+    ret->flags = src_ij->flags;
+    ggml_set_name(ret, src_mirror->name);
+    ret->buffer    = src_ij->buffer;
+    ret->view_src  = src_ij;
+    ret->view_offs = (size_t) lo * src_ij->nb[axis];
+    ggml_backend_buffer_init_tensor(src_ij->buffer, ret);
+    ret->data = (char *) src_ij->data + ret->view_offs;
+
+    return ret;
+}
+
 static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
     GGML_UNUSED(buffer);
     return (void *) 0x1000000000000000; // FIXME
@@ -1290,7 +1398,8 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             if (tensor->src[i] == tensor) {
                 t_ij->src[i] = t_ij;
             } else if (t_ij->src[i] != nullptr && ggml_backend_buffer_is_meta(t_ij->src[i]->buffer)) {
-                t_ij->src[i] = ggml_backend_meta_buffer_simple_tensor(tensor->src[i], j);
+                ggml_tensor * window = ggml_backend_meta_bin_bcast_window(stc, tensor, i, j, n_simple_bufs);
+                t_ij->src[i] = window != nullptr ? window : ggml_backend_meta_buffer_simple_tensor(tensor->src[i], j);
             }
         }
 
@@ -1358,7 +1467,7 @@ static void ggml_backend_meta_buffer_memset_tensor(
                 for (size_t r = 0; r < split_state.nr[s]; r++) {
                     for (size_t j = 0; j < n_bufs; j++) {
                         ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
+                        ggml_backend_meta_check_split_ne(tensor, split_state.ne[s*n_bufs + j], blck_size);
                         const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
                         for (int64_t row = 0; row < row_count; row++) {
                             ggml_backend_tensor_memset(simple_tensor, value,
@@ -1459,7 +1568,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                 for (size_t r = 0; r < split_state.nr[s]; r++) {
                     for (size_t j = 0; j < n_bufs; j++) {
                         ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
+                        ggml_backend_meta_check_split_ne(tensor, split_state.ne[s*n_bufs + j], blck_size);
                         const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
                         ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
                             simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,
@@ -1587,7 +1696,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                 for (size_t r = 0; r < split_state.nr[s]; r++) {
                     for (size_t j = 0; j < n_bufs; j++) {
                         const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
+                        ggml_backend_meta_check_split_ne(tensor, split_state.ne[s*n_bufs + j], blck_size);
                         const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
                         ggml_backend_tensor_get_2d(simple_tensor, (char *) data + offset_data,
                             simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,

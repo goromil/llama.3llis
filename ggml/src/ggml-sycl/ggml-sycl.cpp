@@ -4109,6 +4109,12 @@ static bool ggml_sycl_supports_reorder_esimd(enum ggml_type type) {
 
 static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
     switch (type) {
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -5940,28 +5946,56 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
+static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
+                                               ggml_backend_t backend_dst,
                                                const ggml_tensor *src,
                                                ggml_tensor *dst) try {
-    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
-    bool is_cpy_supported                = dst->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) &&
-                            ggml_backend_buffer_is_sycl(src->buffer);
+    if (!ggml_backend_is_sycl(backend_src) || !ggml_backend_is_sycl(backend_dst)) {
+        return false;
+    }
+
+    ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+
+    if (!ggml_backend_buffer_is_sycl(buf_src) || !ggml_backend_buffer_is_sycl(buf_dst)) {
+        return false;
+    }
+
+    ggml_backend_sycl_context * sycl_ctx_src = (ggml_backend_sycl_context *) backend_src->context;
+    ggml_backend_sycl_context * sycl_ctx_dst = (ggml_backend_sycl_context *) backend_dst->context;
+
+    ggml_backend_sycl_buffer_context * buf_ctx_src = (ggml_backend_sycl_buffer_context *) buf_src->context;
+    ggml_backend_sycl_buffer_context * buf_ctx_dst = (ggml_backend_sycl_buffer_context *) buf_dst->context;
+
+    if (sycl_ctx_src->device != buf_ctx_src->device || sycl_ctx_dst->device != buf_ctx_dst->device) {
+        return false;
+    }
+
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
-    GGML_SYCL_DEBUG(" is_cpy_supported=%d\n", is_cpy_supported);
-    if (is_cpy_supported) {
-        /*
-        DPCT1009:215: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-            dst->data, src->data, ggml_nbytes(dst))));
+
+    const queue_ptr q_src  = sycl_ctx_src->stream(sycl_ctx_src->device, 0);
+    const queue_ptr q_dst  = sycl_ctx_dst->stream(sycl_ctx_dst->device, 0);
+    const size_t    nbytes = ggml_nbytes(dst);
+
+    if (backend_src == backend_dst) {
+        SYCL_CHECK(CHECK_TRY_ERROR(q_src->memcpy(dst->data, src->data, nbytes)));
         return true;
     }
 
+    // d2d peer copy queued on the src queue: in-order with the src side reads and
+    // with any later src writes, so only the dst queue needs the completion edge.
+    // Host staging stays off the hot path - decline and let the caller block.
+    if (q_src->get_device().ext_oneapi_can_access_peer(q_dst->get_device(),
+                                                       sycl::ext::oneapi::peer_access::access_supported)) {
+        q_src->get_device().ext_oneapi_enable_peer_access(q_dst->get_device());
+        sycl::event ev = q_src->memcpy(dst->data, src->data, nbytes);
+        SYCL_CHECK(CHECK_TRY_ERROR(q_dst->ext_oneapi_submit_barrier({ ev })));
+        return true;
+    }
+
+    GGML_SYCL_DEBUG(" %s: no peer access between devices\n", __func__);
     return false;
 }
 catch (sycl::exception const &exc) {
@@ -6300,9 +6334,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .get_tensor_async        = */ ggml_backend_sycl_get_tensor_async,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL, // ggml_backend_sycl_cpy_tensor_async,
-                                           // // TODO: update for the new
-                                           // interface
+    /* .cpy_tensor_async        = */ ggml_backend_sycl_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_sycl_synchronize,
     /* .graph_plan_create       = */ NULL,
     /* .graph_plan_free         = */ NULL,
@@ -6494,6 +6526,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
+                // PTQ1_0 is a trit codebook with no kernels here. The trellis types it
+                // ships with (TQ2_T, TQK6/7, TQP5/6/7) decode on the fly in mmvq and dmmv.
+                if (src0_type == GGML_TYPE_PTQ1_0) {
+                    return false;
+                }
+
                 return true;
             }
         case GGML_OP_OUT_PROD:
@@ -6531,6 +6569,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_TQ2_T:
+                    case GGML_TYPE_TQK6:
+                    case GGML_TYPE_TQK7:
+                    case GGML_TYPE_TQP5:
+                    case GGML_TYPE_TQP6:
+                    case GGML_TYPE_TQP7:
                         return true;
                     default:
                         return false;
@@ -6995,6 +7039,18 @@ struct ggml_backend_sycl_comm_context {
     std::unique_ptr<ggml_sycl_pool_alloc<uint8_t>> buf0;
     std::unique_ptr<ggml_sycl_pool_alloc<uint8_t>> buf1;
     int64_t buf_nelem = 0;
+    // Persistent host staging for the FP32/F16 cross-device copies, 4*nelem
+    // bytes each. Pageable malloc: the two devices are in separate SYCL
+    // contexts, so no pinned buffer is reachable from both. Persistent so an
+    // async D2H/H2D cannot touch freed memory.
+    void * host0 = nullptr;
+    void * host1 = nullptr;
+    // Last allreduce's H2D read of each staging buffer. The queues are
+    // independent, so the next D2H chains behind it before overwriting.
+    sycl::event ar_host0_read_done;
+    sycl::event ar_host1_read_done;
+    bool ar_host0_used = false;
+    bool ar_host1_used = false;
 };
 
 void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends) try {
@@ -7007,6 +7063,11 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
     // Initial version: N=2 only. For N!=2, returning null makes the
     // meta-backend skip this backend-specific allreduce entirely.
     if (n_backends != 2) {
+        return nullptr;
+    }
+
+    // Probe switch: force the meta-backend generic all-reduce fallback.
+    if (getenv("GGML_SYCL_TP_NO_COMM") != nullptr) {
         return nullptr;
     }
 
@@ -7038,7 +7099,54 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
         } catch (...) { /* best effort during shutdown */ }
     }
 
+    free(comm_ctx->host0);
+    free(comm_ctx->host1);
+
     delete comm_ctx;
+}
+
+// One cross-device allreduce copy with no CPU blocking wait. The two devices
+// are in separate SYCL contexts, so a raw peer-USM q->memcpy is a silent
+// no-op: route through L0 direct copy, P2P, or host staging. Queue-side
+// memcpy is the safe pageable-host form here; edges ride events and CPU-side
+// waits, and the add kernel enqueued later on the same queue runs in order
+// after the copy.
+// gate_read_done waits out the previous allreduce's H2D read of host_buf
+// (the queues are independent). Returns the event that last read host_buf;
+// the caller records it for the next allreduce.
+static sycl::event ggml_backend_sycl_comm_ar_copy(int device_dst, queue_ptr q_dst,
+                                                  int device_src, queue_ptr q_src,
+                                                  void * dst, const void * src, size_t nbytes,
+                                                  void * host_buf, bool gate_read_done,
+                                                  sycl::event host_read_done) {
+#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+    if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_L0) {
+        const bool l0_copy_supported =
+            ggml_sycl_is_l0_discrete_gpu(device_dst) && ggml_sycl_is_l0_discrete_gpu(device_src);
+        if (g_ggml_sycl_use_level_zero_api && l0_copy_supported) {
+            // Legacy L0 immediate copy completes before returning; only the
+            // producer must be done.
+            q_src->wait();
+            dev2dev_memcpy(device_dst, *q_dst, device_src, *q_src, dst, src, nbytes);
+            return sycl::event();
+        }
+    }
+#endif
+    if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL &&
+        q_dst->get_device().ext_oneapi_can_access_peer(q_src->get_device(),
+                                                       sycl::ext::oneapi::peer_access::access_supported)) {
+        q_dst->get_device().ext_oneapi_enable_peer_access(q_src->get_device());
+        // Producer drain CPU-side, like the blocking dev2dev peer form.
+        q_src->wait();
+        return q_dst->memcpy(dst, src, nbytes);
+    }
+    if (gate_read_done) {
+        // WAR: the next D2H must not overwrite host_buf while the previous
+        // H2D still reads it.
+        host_read_done.wait();
+    }
+    sycl::event d2h = q_src->memcpy(host_buf, src, nbytes);
+    return q_dst->memcpy(dst, host_buf, nbytes, { d2h });
 }
 
 bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
@@ -7080,29 +7188,43 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
 
-    // Grow per-device byte buffers if needed (4 * nelem bytes each).
+    // Grow per-device byte buffers if needed (4 * nelem bytes each). Wait
+    // both queues before reusing the old storage: a prior allreduce's async
+    // copy or add may still read it.
     if (comm_ctx->buf_nelem < nelem) {
+        q0->wait();
+        q1->wait();
         comm_ctx->buf0->realloc(nelem * 4);
         comm_ctx->buf1->realloc(nelem * 4);
+        free(comm_ctx->host0);
+        free(comm_ctx->host1);
+        comm_ctx->host0 = malloc(nelem * 4);
+        comm_ctx->host1 = malloc(nelem * 4);
+        if (comm_ctx->host0 == nullptr || comm_ctx->host1 == nullptr) {
+            return false;
+        }
         comm_ctx->buf_nelem = nelem;
     }
     uint8_t * buf0 = comm_ctx->buf0->get();
     uint8_t * buf1 = comm_ctx->buf1->get();
 
     // F16 native path: direct 2-byte cross-device copy + add, skipping the
-    // F32 round-trip the meta-backend fallback would force. Cross-device copies
-    // go through dev2dev_memcpy because the two devices are in separate SYCL
-    // contexts (a raw peer-USM q->memcpy would be a silent no-op).
+    // F32 round-trip the meta-backend fallback would force. ar_copy keeps the
+    // both-queue drain off the hot path (see its header comment).
     if (tensors[0]->type == GGML_TYPE_F16) {
         sycl::half * f16_out0 = (sycl::half *) tensors[0]->data;
         sycl::half * f16_out1 = (sycl::half *) tensors[1]->data;
         sycl::half * f16_tmp0 = (sycl::half *) buf0;
         sycl::half * f16_tmp1 = (sycl::half *) buf1;
 
-        q0->wait();
-        q1->wait();
-        dev2dev_memcpy(ctx0->device, *q0, ctx1->device, *q1, f16_tmp0, tensors[1]->data, nbytes);
-        dev2dev_memcpy(ctx1->device, *q1, ctx0->device, *q0, f16_tmp1, tensors[0]->data, nbytes);
+        comm_ctx->ar_host0_read_done = ggml_backend_sycl_comm_ar_copy(
+            ctx0->device, q0, ctx1->device, q1, f16_tmp0, tensors[1]->data, nbytes,
+            comm_ctx->host0, comm_ctx->ar_host0_used, comm_ctx->ar_host0_read_done);
+        comm_ctx->ar_host1_read_done = ggml_backend_sycl_comm_ar_copy(
+            ctx1->device, q1, ctx0->device, q0, f16_tmp1, tensors[0]->data, nbytes,
+            comm_ctx->host1, comm_ctx->ar_host1_used, comm_ctx->ar_host1_read_done);
+        comm_ctx->ar_host0_used = true;
+        comm_ctx->ar_host1_used = true;
 
         q0->submit([&](sycl::handler & h) {
             h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
@@ -7126,31 +7248,10 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     // NCCL allreduce pattern for n_backends=2.
     static constexpr int64_t BF16_THRESHOLD = 32768;
 
+    // Small partials ride the meta butterfly: the FP32 staging path aborted
+    // at runtime in the async cross-device copies (oneAPI L0 lowering).
     if (nelem < BF16_THRESHOLD) {
-        // FP32 small path: 4 SYCL submissions per allreduce.
-        float * tmp0 = (float *) buf0;
-        float * tmp1 = (float *) buf1;
-
-        // COMM-D2D-FIX: the two devices are in SEPARATE SYCL contexts, so a raw
-        // q->memcpy of a peer USM pointer is a silent no-op. Route cross-device
-        // copies through dev2dev_memcpy (L0 direct copy / host staging). It is
-        // synchronous, so wait for the local partials to be produced first.
-        q0->wait();
-        q1->wait();
-        dev2dev_memcpy(ctx0->device, *q0, ctx1->device, *q1, tmp0, tensors[1]->data, nbytes);
-        dev2dev_memcpy(ctx1->device, *q1, ctx0->device, *q0, tmp1, tensors[0]->data, nbytes);
-
-        q0->submit([&](sycl::handler & h) {
-            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-                out0[i] += tmp0[i];
-            });
-        });
-        q1->submit([&](sycl::handler & h) {
-            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-                out1[i] += tmp1[i];
-            });
-        });
-        return true;
+        return false;
     }
 
     // BF16 large path: 6 SYCL submissions per allreduce, but the

@@ -2,6 +2,17 @@
 
 #include "ggml-vulkan.h"
 
+// Enable the platform-specific external semaphore bindings (Win32 handles).
+// NOMINMAX must precede windows.h so std::numeric_limits<>::max() stays legal.
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX 1
+#endif
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR 1
+#endif
+#endif
+
 #include <vulkan/vulkan_core.h>
 
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
@@ -690,6 +701,10 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
+    // Timeline semaphores shareable across devices, for cross-device AllReduce staging.
+    bool external_semaphore {};
+    bool external_semaphore_present {};
+    vk::ExternalSemaphoreHandleTypeFlagBits external_semaphore_handle_type {};
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -1081,6 +1096,35 @@ struct vk_semaphore {
     uint64_t value;
 };
 
+// Cross-device staging: host pages imported on both devices, chained with a pair of
+// timeline semaphores shared across devices so each submit uses a handle owned by its
+// own queue's device.
+static constexpr uint64_t GGML_VK_AR_RING = 4;  // binary semaphore slots per direction
+struct vk_ar_pair {
+    vk_device src_dev;
+    void * host {};
+    void * host_raw {};
+    size_t size {};
+    size_t align {};
+    vk_buffer dst_buf;  // host pages imported on the dst device
+    vk_buffer src_buf;  // host pages imported on the src device
+    vk::Semaphore ready_src;  // exported on the src device
+    vk::Semaphore ready_dst;  // imported on the dst device
+    vk::Semaphore free_dst;   // exported on the dst device
+    vk::Semaphore free_src;   // imported on the src device
+    // Binary edges rotate over GGML_VK_AR_RING slots, so no semaphore is
+    // signalled twice without a matching wait.
+    std::vector<vk::Semaphore> ready_src_bin;  // exported on the src device
+    std::vector<vk::Semaphore> ready_dst_bin;  // imported on the dst device
+    std::vector<vk::Semaphore> free_dst_bin;   // exported on the dst device
+    std::vector<vk::Semaphore> free_src_bin;   // imported on the src device
+    uint64_t ar_idx {};                        // allreduce copies on this pair
+    uint64_t ring { GGML_VK_AR_RING };         // active slots, GGML_VK_AR_RING env at build
+    size_t slot_size {};                       // staging bytes per ring slot
+    uint64_t ready_value {};
+    uint64_t free_value {};
+};
+
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
@@ -1267,6 +1311,9 @@ struct ggml_backend_vk_context {
     vk_context_ref transfer_ctx;
     vk_semaphore transfer_semaphore;
     uint64_t transfer_semaphore_last_submitted {};
+
+    // Cross-device AllReduce staging, one per source device.
+    std::vector<vk_ar_pair> ar_pairs;
 
     std::vector<vk_context_ref> tensor_ctxs;
 

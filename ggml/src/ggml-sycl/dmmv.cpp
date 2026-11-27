@@ -2,6 +2,7 @@
 #include "dmmv.hpp"
 #include "dequantize.hpp"
 #include "presets.hpp"
+#include "tqp.hpp"
 
 #if defined(__INTEL_LLVM_COMPILER)
     #if __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
@@ -1755,6 +1756,29 @@ static void dequantize_mul_mat_vec_q8_0_sycl(const void *vx, const dfloat *y,
     }
 }
 
+// trellis prefill rows: one weight per value, so qr = 1 (the kernel writes the
+// weights at iqs and iqs + 1), the same fit as Q1_0 above
+template <int qk, dequantize_kernel_t dq>
+static void dequantize_mul_mat_vec_trellis_sycl(const void *vx, const dfloat *y,
+                                                float *dst, const int ncols,
+                                                const int nrows,
+                                                dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
+    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const sycl::range<3> block_nums(1, 1, block_num_y);
+    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+    {
+        dpct::has_capability_or_fail(stream->get_device(),
+                                     {sycl::aspect::fp16});
+
+        stream->parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                dequantize_mul_mat_vec<qk, 1, dq>(vx, y, dst, ncols, nrows, item_ct1);
+            });
+    }
+}
+
 static void dequantize_mul_mat_vec_q2_K_sycl(const void *vx, const float *y,
                                              float *dst, const int ncols,
                                              const int nrows,
@@ -2077,7 +2101,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
         src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F16 ||
-        src0->type == GGML_TYPE_BF16;
+        src0->type == GGML_TYPE_BF16 || ggml_sycl_is_trellis_type(src0->type);
 
     if (src1_convert_f16) {
         scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -2213,6 +2237,24 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
+        case GGML_TYPE_TQ2_T:
+            dequantize_mul_mat_vec_trellis_sycl<QK_TQ2_T, dequantize_row_tq2_t_sycl>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            break;
+        case GGML_TYPE_TQK6:
+            dequantize_mul_mat_vec_trellis_sycl<QK_TQK, dequantize_row_tqk_sycl<6>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            break;
+        case GGML_TYPE_TQK7:
+            dequantize_mul_mat_vec_trellis_sycl<QK_TQK, dequantize_row_tqk_sycl<7>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            break;
+        case GGML_TYPE_TQP5:
+            dequantize_mul_mat_vec_trellis_sycl<QK_TQP, dequantize_row_tqp_sycl<5>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            break;
+        case GGML_TYPE_TQP6:
+            dequantize_mul_mat_vec_trellis_sycl<QK_TQP, dequantize_row_tqp_sycl<6>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            break;
+        case GGML_TYPE_TQP7:
+            dequantize_mul_mat_vec_trellis_sycl<QK_TQP, dequantize_row_tqp_sycl<7>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            break;
         default:
             printf("ggml_sycl_op_dequantize_mul_mat_vec unsupported GGML_TYPE %d\n", src0->type);
             GGML_ABORT("fatal error");

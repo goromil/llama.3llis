@@ -1,6 +1,7 @@
 #include "convert.hpp"
 #include "dequantize.hpp"
 #include "presets.hpp"
+#include "tqp.hpp"
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t k,
@@ -731,6 +732,18 @@ to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
             return dequantize_row_mxfp4_sycl;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_sycl;
+        case GGML_TYPE_TQ2_T:
+            return dequantize_block_sycl<QK_TQ2_T, 1, dequantize_row_tq2_t_sycl>;
+        case GGML_TYPE_TQK6:
+            return dequantize_block_sycl<QK_TQK, 1, dequantize_row_tqk_sycl<6>>;
+        case GGML_TYPE_TQK7:
+            return dequantize_block_sycl<QK_TQK, 1, dequantize_row_tqk_sycl<7>>;
+        case GGML_TYPE_TQP5:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<5>>;
+        case GGML_TYPE_TQP6:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<6>>;
+        case GGML_TYPE_TQP7:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<7>>;
         case GGML_TYPE_F32:
             return convert_unary_sycl<float>;
 #ifdef GGML_SYCL_HAS_BF16
@@ -822,6 +835,18 @@ to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor *dst) {
             return dequantize_row_mxfp4_sycl;
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_sycl;
+        case GGML_TYPE_TQ2_T:
+            return dequantize_block_sycl<QK_TQ2_T, 1, dequantize_row_tq2_t_sycl>;
+        case GGML_TYPE_TQK6:
+            return dequantize_block_sycl<QK_TQK, 1, dequantize_row_tqk_sycl<6>>;
+        case GGML_TYPE_TQK7:
+            return dequantize_block_sycl<QK_TQK, 1, dequantize_row_tqk_sycl<7>>;
+        case GGML_TYPE_TQP5:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<5>>;
+        case GGML_TYPE_TQP6:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<6>>;
+        case GGML_TYPE_TQP7:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<7>>;
         case GGML_TYPE_F16:
             return convert_unary_sycl<sycl::half>;
 #ifdef GGML_SYCL_HAS_BF16

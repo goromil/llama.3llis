@@ -170,7 +170,7 @@ MTMD_API struct mtmd_helper_video_info mtmd_helper_video_get_info(const mtmd_hel
 
 // Read the next item from the video stream; exactly one of out_bitmap or out_text is set per call.
 // *out_bitmap - heap-allocated; caller must free with mtmd_bitmap_free()
-// *out_text   - heap-allocated (always via strdup/malloc); caller must free with free()
+// *out_text   - heap-allocated (always via malloc); caller must free with free()
 // returns 0 on success, -1 on EOF, -2 on error
 MTMD_API int32_t mtmd_helper_video_read_next(mtmd_helper_video * ctx,
             mtmd_bitmap ** out_bitmap,

@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 //#define MTMD_AUDIO_DEBUG
@@ -521,6 +523,18 @@ bool mtmd_helper_support_video(const mtmd_context * ctx) {
 
 #ifdef MTMD_VIDEO
 
+static char * mtmd_stralloc(const char * src) {
+    if (!src) {
+        return nullptr;
+    }
+    const size_t n = strlen(src) + 1;
+    char * dst = (char *) malloc(n);
+    if (dst) {
+        memcpy(dst, src, n);
+    }
+    return dst;
+}
+
 struct mtmd_helper_video {
     const mtmd_context * mctx;
     std::string path;
@@ -804,7 +818,7 @@ struct mtmd_helper_video {
         *out_text   = nullptr;
 
         if (!pending_text.empty()) {
-            *out_text = strdup(pending_text.c_str());
+            *out_text = mtmd_stralloc(pending_text.c_str());
             pending_text.clear();
             return *out_text ? 0 : -2;
         }
@@ -819,7 +833,7 @@ struct mtmd_helper_video {
         if (!start_emitted) {
             start_emitted = true;
             if (!prompt_start.empty()) {
-                *out_text = strdup(prompt_start.c_str());
+                *out_text = mtmd_stralloc(prompt_start.c_str());
                 return *out_text ? 0 : -2;
             }
         }

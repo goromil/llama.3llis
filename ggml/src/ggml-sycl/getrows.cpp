@@ -14,6 +14,7 @@
 #include "common.hpp"
 #include "dequantize.hpp"
 #include "getrows.hpp"
+#include "tqp.hpp"
 
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
@@ -436,6 +437,30 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             break;
         case GGML_TYPE_Q8_0:
             get_rows_sycl<QK8_0, QR8_0, dequantize_q8_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            src1_i32, (float *)dst->data, ctx.stream());
+            break;
+        case GGML_TYPE_TQ2_T:
+            get_rows_sycl_f32<QK_TQ2_T, 1, dequantize_row_tq2_t_f32>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            src1_i32, (float *)dst->data, ctx.stream());
+            break;
+        case GGML_TYPE_TQK6:
+            get_rows_sycl_f32<QK_TQK, 1, dequantize_row_tqk_f32<6>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            src1_i32, (float *)dst->data, ctx.stream());
+            break;
+        case GGML_TYPE_TQK7:
+            get_rows_sycl_f32<QK_TQK, 1, dequantize_row_tqk_f32<7>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            src1_i32, (float *)dst->data, ctx.stream());
+            break;
+        case GGML_TYPE_TQP5:
+            get_rows_sycl_f32<QK_TQP, 1, dequantize_row_tqp_f32<5>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            src1_i32, (float *)dst->data, ctx.stream());
+            break;
+        case GGML_TYPE_TQP6:
+            get_rows_sycl_f32<QK_TQP, 1, dequantize_row_tqp_f32<6>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            src1_i32, (float *)dst->data, ctx.stream());
+            break;
+        case GGML_TYPE_TQP7:
+            get_rows_sycl_f32<QK_TQP, 1, dequantize_row_tqp_f32<7>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         default:
