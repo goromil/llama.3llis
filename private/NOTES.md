@@ -45,6 +45,24 @@ Refresh by append. Do not rewrite wholesale. Timestamp entries.
   malloc + memcpy (mtmd_stralloc in tools/mtmd, stralloc lambda in
   examples/simple-chat). Null src returns null; call sites map null to -2.
 
+## Pitfalls (2026-11-29)
+
+- SYCL big-model loads need PINNED host RAM for the CPU-resident tensors:
+  Gyro L asked for 31.7 GB SYCL_Host at once; with the 8080 child still
+  holding its model the alloc fails and load aborts. Check
+  '\Memory\Available MBytes' before any big load.
+- -ngl 99 + --fit on: common_fit_params aborts ("n_gpu_layers already set
+  by user") and then tries to offload everything -> 19 GB single-tensor
+  SYCL0 alloc failure. Match the server: do NOT pass -ngl, let fit decide.
+- Router /models state is "loaded" (status.value), not "running". Old
+  unload helper filtered on "running" and silently unloaded nothing.
+- Backgrounding a bench run while the harness keeps probing the router
+  reloads the model on 8080 mid-test. Tests run foreground, always
+  (README.md ground rules).
+- Blank line after every llama.log entry was router-side: child writes
+  CRLF, read_output() must strip the '\r' before appending its own '\n'
+  (server-models.cpp). See BACKLOG B4.
+
 ## UI assets (2026-11-19)
 
 - Zero env-var rule: a build must work with nothing set in the shell. Do NOT

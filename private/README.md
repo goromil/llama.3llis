@@ -39,4 +39,26 @@ user-facing product docs.
 - Private fork: we commit directly. No upstream PRs, no reviewer replies,
   no automated pushes on the user's behalf (AGENTS.md).
 - ASCII only in code/docs. Concise comments. Assisted-by trailer on commits.
-- Scripts and docs for fork work live in private/tools/ and here.
+- Scripts and docs for fork work live in private/tools/ and here. Only
+  reusable tools go there; one-off test drivers stay in the temp folder
+  or as one long inline pwsh line (user ruling, 2026-11-29).
+
+## Benchmark discipline (from user, 2026-11-29, strictly enforce)
+
+- Run llama-cli / llama-bench tests in the FOREGROUND. Never background a
+  test while continuing to drive the harness: the harness work (router
+  probes, /props pings) reloads the model into the 8080 router mid-test
+  and corrupts the measurement. Wait for the test to finish, only then
+  continue with anything else.
+- Unload the 8080-loaded model ONCE at the start of a test session:
+  node private/tools/unload8080.js
+  llama-cli / llama-bench cannot unload the router's model themselves.
+  Router /models reports state "loaded" (not "running") - the script
+  matches loaded/running/loading.
+- VRAM on this machine is NEVER sufficient for the big models (user
+  ruling). Do not plan around "enough VRAM"; expect fit/CPU split.
+- Watch -lm mode in tests: must run -lm none, never fall back to mmap
+  (load-time RAM profile differs and skews results).
+- After a failed load the llama-server may NOT release host RAM; the user
+  restarts it (and may stop Windows DSA services to free RAM). Never kill
+  user-owned PIDs; report the situation instead.

@@ -43,7 +43,26 @@ Format: what / why / how to execute / exit criteria / status.
 - Why: fine for now; only flag if cadence must change with server flags.
 - How: none yet.
 - Exit criteria: user confirms cadence acceptable or requests flag.
-- Status: parked (informational only).
+- Update 11-29 DONE: ported 3nary e78fe1b51 1:1 - TIMINGS_PRINT_CHANGE
+  gate (10%) on print_timings_tg and print_timings_pp, fields reset in
+  server_slot::reset(). Also split audit_ckpt: ok lines downgraded to
+  SLT_INF (verb >=3), DRIFT stays SLT_WRN. Build-vulkan green. The bare
+  empty lines in llama.log are NOT from common/log.cpp (print is verbatim,
+  LOG_TMPL queues nothing when blocked); they come from call sites passing
+  bare "\n" plus the launcher's chunk-prefix wrapper.
+- Update 11-29 (2) ROOT CAUSE of the blank line after EVERY llama.log
+  entry: router mode. server-models.cpp read_output kept the child's CRLF
+  terminator inside the forwarded line; the router's text-mode stdout then
+  re-encoded the embedded LF as another CRLF (pwsh 1>> passes bytes
+  unchanged). The [%5d] prefix in llama.log is the child's port, not a
+  pid. Fix: strip the child's trailing '\r' before appending our own '\n'.
+  Verified end-to-end with the vocab-gguf router test through the pwsh
+  task chain: CR=14 LF=14, zero CRLF-CRLF doubles. The few remaining
+  [port]-prefixed blank lines are the child's own section separators.
+- Update 11-29 (3): audit ok lines still flooded at service verb 3 (INF
+  threshold), so downgraded to SLT_DBG (visible only at verb >=5); DRIFT
+  stays SLT_WRN. Verified in live log after user rebuild.
+- Status: closed.
 
 ## B5. Review + port 3nary's adaptive KV ctx (added 11-15, ACTIVE)
 

@@ -840,3 +840,22 @@ greedy llama-completion, same model, -c 8192, truth table:
    not be enabled for TQ models. Candidate cause to chase later: lazy pair
    rebuild mid-run (new pair size destroys the old pair's semaphores) plus
    imported-handle memory visibility on this driver.
+
+F23 MTP draft on Flash-Next-Gyro-L is a small net win (2026-11-29): A/B on
+build-sycl llama-cli, TQ3_0-noPLE Gyro L + PLE IQ4_NL, -c 32768, -fa on,
+-sm layer, -lm none, greedy, 15028-token prompt, -n 512, 8080 model
+unloaded first, foreground runs (see README benchmark discipline):
+- plain:  pp 242.24 / tg 21.28 tok/s (46.99 ms/token)
+- draft-mtp (mtp-Qwen3.8-Flash-Next-draft.gguf, 2.51 GB):
+  pp 261.24 / tg 23.64 tok/s (42.30 ms/token)
+- draft acceptance 0.594 greedy (326/549), mean len 2.77. Service log at
+  temp 0.85 showed 0.551 / mean 2.65 over 6198 tokens.
+=> Verdict: +11% tg at mean len ~2.7; keep MTP on. The draft is far from
+   free: ideal speedup for mean 2.77 is ~1.4x, observed 1.11x, so the
+   draft+verify step costs roughly 1.6x a plain decode step. With the 50 GB
+   TQ3_0 + 27 GB PLE decode bandwidth-bound, the lever is draft length
+   (server uses 4): cutting to 2-3 lowers the per-step cost and trades
+   accepted tokens; worth a follow-up A/B at --spec-draft-n-max 2/3 before
+   touching anything else. Production tg at 86k ctx position was 12.9 tok/s
+   with draft vs 21.3 at 15k without - both effects (long position, draft)
+   mix in the service log; trust only same-length comparisons.
