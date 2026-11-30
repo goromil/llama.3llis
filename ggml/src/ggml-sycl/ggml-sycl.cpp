@@ -5946,6 +5946,83 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// batched strided host<->device copy, the cudaMemcpy2DAsync equivalent
+static void ggml_sycl_copy_2d(sycl::queue * stream, void * dst, size_t dpitch,
+                              const void * src, size_t spitch, size_t width, size_t n_copies) {
+#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+    // region copy on the queue's own immediate command list keeps ordering with all other SYCL commands
+    if (g_ggml_sycl_use_level_zero_api && stream->get_backend() == sycl::backend::ext_oneapi_level_zero &&
+        width <= UINT32_MAX && n_copies <= UINT32_MAX && dpitch <= UINT32_MAX && spitch <= UINT32_MAX) {
+        auto native_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(*stream);
+        if (std::holds_alternative<ze_command_list_handle_t>(native_q)) {
+            ze_copy_region_t region = {};
+            region.originX = 0;
+            region.originY = 0;
+            region.originZ = 0;
+            region.width   = (uint32_t) width;
+            region.height  = (uint32_t) n_copies;
+            region.depth   = 0;  // 2D
+            ze_result_t r  = zeCommandListAppendMemoryCopyRegion(
+                std::get<ze_command_list_handle_t>(native_q), dst, &region, (uint32_t) dpitch, 0,
+                src, &region, (uint32_t) spitch, 0, nullptr, 0, nullptr);
+            if (r == ZE_RESULT_SUCCESS) {
+                return;
+            }
+            GGML_LOG_DEBUG("%s: L0 region copy failed (%d), falling back to per-row copies\n",
+                __func__, (int) r);
+        }
+    }
+#endif
+    for (size_t i = 0; i < n_copies; i++) {
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy((char *) dst + i*dpitch,
+            (const char *) src + i*spitch, width)));
+    }
+}
+
+static void ggml_backend_sycl_set_tensor_2d_async(ggml_backend_t backend,
+                                                  ggml_tensor *tensor,
+                                                  const void *data, size_t offset,
+                                                  size_t size, size_t n_copies,
+                                                  size_t stride_tensor, size_t stride_data) try {
+    GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
+    GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
+    GGML_SYCL_DEBUG(" size=%zu offset=%zu n_copies=%zu\n", size, offset, n_copies);
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+    GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    ggml_sycl_copy_2d(stream, (char *) tensor->data + offset, stride_tensor,
+        data, stride_data, size, n_copies);
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
+static void ggml_backend_sycl_get_tensor_2d_async(ggml_backend_t backend,
+                                                  const ggml_tensor *tensor,
+                                                  void *data, size_t offset,
+                                                  size_t size, size_t n_copies,
+                                                  size_t stride_tensor, size_t stride_data) try {
+    GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
+    GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
+    GGML_SYCL_DEBUG(" size=%zu offset=%zu n_copies=%zu\n", size, offset, n_copies);
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+    GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    ggml_sycl_copy_2d(stream, data, stride_data,
+        (const char *) tensor->data + offset, stride_tensor, size, n_copies);
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
 static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
                                                ggml_backend_t backend_dst,
                                                const ggml_tensor *src,
@@ -6332,8 +6409,8 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .free                    = */ ggml_backend_sycl_free,
     /* .set_tensor_async        = */ ggml_backend_sycl_set_tensor_async,
     /* .get_tensor_async        = */ ggml_backend_sycl_get_tensor_async,
-    /* .set_tensor_2d_async     = */ NULL,
-    /* .get_tensor_2d_async     = */ NULL,
+    /* .set_tensor_2d_async     = */ ggml_backend_sycl_set_tensor_2d_async,
+    /* .get_tensor_2d_async     = */ ggml_backend_sycl_get_tensor_2d_async,
     /* .cpy_tensor_async        = */ ggml_backend_sycl_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_sycl_synchronize,
     /* .graph_plan_create       = */ NULL,
