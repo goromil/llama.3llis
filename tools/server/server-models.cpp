@@ -167,7 +167,11 @@ private:
                 if (nl == std::string::npos) {
                     break;
                 }
-                std::string line = c.buf.substr(start, nl + 1 - start);
+                size_t end = nl;
+                if (end > start && c.buf[end - 1] == '\r') {
+                    end--; // children on Windows write CRLF; our stdout will add its own newline
+                }
+                std::string line = c.buf.substr(start, end - start) + "\n";
                 start = nl + 1;
                 on_line(c, line);
             }
