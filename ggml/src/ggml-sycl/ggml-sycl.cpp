@@ -107,6 +107,7 @@ int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_use_async_mem_op = 0;
 int g_ggml_sycl_use_async_mem_op_requested = 1;
 int g_ggml_sycl_use_level_zero_api = 0;
+int g_ggml_sycl_use_copy_2d_region = 1;
 int g_ggml_sycl_enable_flash_attention = 1;
 int g_ggml_sycl_dev2dev_memcpy = DEV2DEV_MEMCPY_SYCL;
 int g_ggml_sycl_usm_system = 0;
@@ -364,6 +365,7 @@ static void ggml_check_sycl() try {
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
         g_ggml_sycl_use_level_zero_api = ggml_sycl_get_env("GGML_SYCL_USE_LEVEL_ZERO_API", 1);
+        g_ggml_sycl_use_copy_2d_region = ggml_sycl_get_env("GGML_SYCL_COPY_2D_REGION", 1);
 #else
         g_ggml_sycl_use_level_zero_api = 0;
 #endif
@@ -5946,31 +5948,55 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+// the SYCL runtime owns and resets its own command list, so appends made to it can be discarded
+// before execution; use a private immediate command list in synchronous mode instead, the copy
+// is complete when this returns and the queue is drained first to keep ordering
+static ze_result_t ggml_sycl_copy_2d_region(sycl::queue * stream, void * dst, size_t dpitch,
+                                            const void * src, size_t spitch, size_t width, size_t n_copies) {
+    ze_command_queue_desc_t cq_desc = {
+        ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 0,
+        ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS, ZE_COMMAND_QUEUE_PRIORITY_NORMAL
+    };
+    ze_command_list_handle_t cl = nullptr;
+    ze_result_t r = zeCommandListCreateImmediate(
+        sycl::get_native<sycl::backend::ext_oneapi_level_zero>(stream->get_context()),
+        sycl::get_native<sycl::backend::ext_oneapi_level_zero>(stream->get_device()),
+        &cq_desc, &cl);
+    if (r != ZE_RESULT_SUCCESS) {
+        return r;
+    }
+    ze_copy_region_t region = {};
+    region.originX = 0;
+    region.originY = 0;
+    region.originZ = 0;
+    region.width   = (uint32_t) width;
+    region.height  = (uint32_t) n_copies;
+    region.depth   = 0;  // 2D
+    r = zeCommandListAppendMemoryCopyRegion(cl, dst, &region, (uint32_t) dpitch, 0,
+                                            src, &region, (uint32_t) spitch, 0, nullptr, 0, nullptr);
+    zeCommandListDestroy(cl);
+    return r;
+}
+#endif
+
 // batched strided host<->device copy, the cudaMemcpy2DAsync equivalent
 static void ggml_sycl_copy_2d(sycl::queue * stream, void * dst, size_t dpitch,
                               const void * src, size_t spitch, size_t width, size_t n_copies) {
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
-    // region copy on the queue's own immediate command list keeps ordering with all other SYCL commands
-    if (g_ggml_sycl_use_level_zero_api && stream->get_backend() == sycl::backend::ext_oneapi_level_zero &&
+    // pitched DtoH into pageable host memory silently drops rows on the L0 driver,
+    // so only use the region path when the destination is device memory
+    if (g_ggml_sycl_use_level_zero_api && g_ggml_sycl_use_copy_2d_region &&
+        stream->get_backend() == sycl::backend::ext_oneapi_level_zero &&
+        sycl::get_pointer_type(dst, stream->get_context()) == sycl::usm::alloc::device &&
         width <= UINT32_MAX && n_copies <= UINT32_MAX && dpitch <= UINT32_MAX && spitch <= UINT32_MAX) {
-        auto native_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(*stream);
-        if (std::holds_alternative<ze_command_list_handle_t>(native_q)) {
-            ze_copy_region_t region = {};
-            region.originX = 0;
-            region.originY = 0;
-            region.originZ = 0;
-            region.width   = (uint32_t) width;
-            region.height  = (uint32_t) n_copies;
-            region.depth   = 0;  // 2D
-            ze_result_t r  = zeCommandListAppendMemoryCopyRegion(
-                std::get<ze_command_list_handle_t>(native_q), dst, &region, (uint32_t) dpitch, 0,
-                src, &region, (uint32_t) spitch, 0, nullptr, 0, nullptr);
-            if (r == ZE_RESULT_SUCCESS) {
-                return;
-            }
-            GGML_LOG_DEBUG("%s: L0 region copy failed (%d), falling back to per-row copies\n",
-                __func__, (int) r);
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier().wait()));
+        ze_result_t r = ggml_sycl_copy_2d_region(stream, dst, dpitch, src, spitch, width, n_copies);
+        if (r == ZE_RESULT_SUCCESS) {
+            return;
         }
+        GGML_LOG_DEBUG("%s: L0 region copy failed (%d), falling back to per-row copies\n",
+            __func__, (int) r);
     }
 #endif
     for (size_t i = 0; i < n_copies; i++) {

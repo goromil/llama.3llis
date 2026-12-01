@@ -86,7 +86,10 @@ int64_t downsample_sycl_global_range(int64_t accumulate_block_num, int64_t block
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
 static bool ggml_sycl_use_level_zero_device_alloc(sycl::queue &q) {
-    return g_ggml_sycl_use_level_zero_api &&
+    // debug knob: GGML_SYCL_L0_DEVICE_ALLOC=0 forces sycl::malloc_device even when L0 is enabled
+    static const int use_l0_alloc = getenv("GGML_SYCL_L0_DEVICE_ALLOC") == nullptr ? 1 : atoi(getenv("GGML_SYCL_L0_DEVICE_ALLOC"));
+    return use_l0_alloc &&
+        g_ggml_sycl_use_level_zero_api &&
         q.get_device().is_gpu() &&
         q.get_backend() == sycl::backend::ext_oneapi_level_zero;
 }
