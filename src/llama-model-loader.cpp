@@ -1973,6 +1973,44 @@ bool llama_model_loader::load_all_data(
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
     }
+
+    // debug: compare async-uploaded tensors against the file to localize upload corruption
+    if (upload_backend && getenv("LLAMA_ASYNC_UPLOAD_CHECK")) {
+        for (auto * cur : tensors) {
+            if (!cur->buffer || ggml_backend_buffer_is_host(cur->buffer)) {
+                continue;
+            }
+            const auto * weight = get_weight(ggml_get_name(cur));
+            if (!weight || lazy.has(cur)) {
+                continue;
+            }
+            const size_t n = ggml_nbytes(cur);
+            std::vector<uint8_t> want(n), got(n);
+            files.at(weight->idx)->seek(weight->offs, SEEK_SET);
+            files.at(weight->idx)->read_raw(want.data(), n);
+            ggml_backend_tensor_get(cur, got.data(), 0, n);
+            size_t n_bad = 0, bad_lo = n, bad_hi = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (got[i] != want[i]) {
+                    n_bad++;
+                    bad_lo = std::min(bad_lo, i);
+                    bad_hi = std::max(bad_hi, i);
+                }
+            }
+            if (n_bad) {
+                LLAMA_LOG_ERROR("%s: async upload mismatch '%s' %zu/%zu bad bytes, range %zu..%zu\n",
+                    __func__, ggml_get_name(cur), n_bad, n, bad_lo, bad_hi);
+                const size_t d = std::min<size_t>(32, n - bad_lo);
+                std::string hs, hw;
+                for (size_t i = 0; i < d; i++) {
+                    hs += format("%02x", got[bad_lo + i]);
+                    hw += format("%02x", want[bad_lo + i]);
+                }
+                LLAMA_LOG_ERROR("%s:   device %s\n%s:   file   %s\n", __func__, hs.c_str(), __func__, hw.c_str());
+            }
+        }
+    }
+
     for (auto * buf : host_buffers) {
         ggml_backend_buffer_free(buf);
     }
