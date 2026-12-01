@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1621,6 +1622,145 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// PARTIAL split: each contributor device stores value/n_contributors, non-contributors store 0, get sums them back
+// fp16/bf16 arithmetic goes through fp32, integer division truncates so integer partitions are approximate
+
+template <typename T> static T ggml_backend_meta_partial_add(T a, T b) {
+    if constexpr (std::is_same_v<T, ggml_fp16_t>) {
+        return GGML_FP32_TO_FP16(GGML_FP16_TO_FP32(a) + GGML_FP16_TO_FP32(b));
+    } else if constexpr (std::is_same_v<T, ggml_bf16_t>) {
+        return GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(a) + GGML_BF16_TO_FP32(b));
+    } else {
+        return a + b;
+    }
+}
+
+template <typename T> static T ggml_backend_meta_partial_div(T a, size_t n) {
+    if constexpr (std::is_same_v<T, ggml_fp16_t>) {
+        return GGML_FP32_TO_FP16(GGML_FP16_TO_FP32(a) / n);
+    } else if constexpr (std::is_same_v<T, ggml_bf16_t>) {
+        return GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(a) / n);
+    } else {
+        return a / n;
+    }
+}
+
+static std::pair<size_t, bool> ggml_backend_meta_partial_contributors(const ggml_backend_meta_split_state & split_state, size_t n_bufs) {
+    size_t n_contributors = 0;
+    for (size_t j = 0; j < n_bufs; j++) {
+        n_contributors += split_state.ne[j] != 0;
+    }
+    const bool has_mask = n_contributors != 0;
+    if (!has_mask) {
+        n_contributors = n_bufs;
+    }
+    return { n_contributors, has_mask };
+}
+
+template <typename T>
+static std::vector<T> ggml_backend_meta_partial_values(const void * data, size_t size, size_t n_contributors) {
+    std::vector<T> tmp(size / sizeof(T));
+    const T * in = (const T *) data;
+    for (size_t i = 0; i < tmp.size(); i++) {
+        tmp[i] = ggml_backend_meta_partial_div<T>(in[i], n_contributors);
+    }
+    return tmp;
+}
+
+template <typename T>
+static void ggml_backend_meta_partial_set(const ggml_tensor * tensor, const ggml_backend_meta_split_state & split_state,
+                                          const void * data, size_t offset, size_t size, size_t n_bufs) {
+    GGML_ASSERT(offset % sizeof(T) == 0);
+    GGML_ASSERT(size   % sizeof(T) == 0);
+    const auto [n_contributors, has_mask] = ggml_backend_meta_partial_contributors(split_state, n_bufs);
+    const std::vector<T> tmp = ggml_backend_meta_partial_values<T>(data, size, n_contributors);
+    std::vector<T> zero;
+    if (has_mask) {
+        zero.resize(size / sizeof(T));
+    }
+    ggml_backend_meta_foreach(n_bufs, 0, size, [&](size_t j) {
+        ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        const T * partial = has_mask && split_state.ne[j] == 0 ? zero.data() : tmp.data();
+        ggml_backend_tensor_set(simple_tensor, partial, offset, size);
+    });
+}
+
+template <typename T>
+static void ggml_backend_meta_partial_get(const ggml_tensor * tensor, void * data, size_t offset, size_t size, size_t n_bufs) {
+    GGML_ASSERT(offset % sizeof(T) == 0);
+    GGML_ASSERT(size   % sizeof(T) == 0);
+    const size_t n_values = size / sizeof(T);
+    T * out = (T *) data;
+    std::vector<T> tmp(n_values);
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, j), tmp.data(), offset, size);
+        for (size_t i = 0; i < n_values; i++) {
+            out[i] = j == 0 ? tmp[i] : ggml_backend_meta_partial_add<T>(out[i], tmp[i]);
+        }
+    }
+}
+
+// async variants: queue the copies on all simple backends first so the DMA of the devices overlaps
+template <typename T>
+static void ggml_backend_meta_partial_set_async(ggml_backend_t backend, const ggml_tensor * tensor,
+                                                const ggml_backend_meta_split_state & split_state,
+                                                const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(offset % sizeof(T) == 0);
+    GGML_ASSERT(size   % sizeof(T) == 0);
+    const size_t n_bufs = ggml_backend_meta_n_backends(backend);
+    const auto [n_contributors, has_mask] = ggml_backend_meta_partial_contributors(split_state, n_bufs);
+    const std::vector<T> tmp = ggml_backend_meta_partial_values<T>(data, size, n_contributors);
+    std::vector<T> zero;
+    if (has_mask) {
+        zero.resize(size / sizeof(T));
+    }
+    for (size_t j = 0; j < n_bufs; j++) {
+        const T * partial = has_mask && split_state.ne[j] == 0 ? zero.data() : tmp.data();
+        ggml_backend_tensor_set_async(ggml_backend_meta_simple_backend(backend, j),
+            ggml_backend_meta_buffer_simple_tensor(tensor, j), partial, offset, size);
+    }
+    // tmp/zero are local, so wait for the DMA before returning
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
+    }
+}
+
+template <typename T>
+static void ggml_backend_meta_partial_get_async(ggml_backend_t backend, const ggml_tensor * tensor,
+                                                void * data, size_t offset, size_t size) {
+    GGML_ASSERT(offset % sizeof(T) == 0);
+    GGML_ASSERT(size   % sizeof(T) == 0);
+    const size_t n_bufs = ggml_backend_meta_n_backends(backend);
+    const size_t n_values = size / sizeof(T);
+    std::vector<std::vector<T>> tmps(n_bufs, std::vector<T>(n_values));
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_backend_tensor_get_async(ggml_backend_meta_simple_backend(backend, j),
+            ggml_backend_meta_buffer_simple_tensor(tensor, j), tmps[j].data(), offset, size);
+    }
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
+    }
+    T * out = (T *) data;
+    for (size_t j = 0; j < n_bufs; j++) {
+        for (size_t i = 0; i < n_values; i++) {
+            out[i] = j == 0 ? tmps[j][i] : ggml_backend_meta_partial_add<T>(out[i], tmps[j][i]);
+        }
+    }
+}
+
+// dispatch a templated PARTIAL call on the tensor type
+#define ggml_backend_meta_partial_dispatch(FUNC, ...) \
+    switch (tensor->type) { \
+        case GGML_TYPE_F32:  FUNC<float>       (__VA_ARGS__); break; \
+        case GGML_TYPE_F16:  FUNC<ggml_fp16_t >(__VA_ARGS__); break; \
+        case GGML_TYPE_BF16: FUNC<ggml_bf16_t >(__VA_ARGS__); break; \
+        case GGML_TYPE_I64:  FUNC<int64_t>     (__VA_ARGS__); break; \
+        case GGML_TYPE_I32:  FUNC<int32_t>     (__VA_ARGS__); break; \
+        case GGML_TYPE_I16:  FUNC<int16_t>     (__VA_ARGS__); break; \
+        case GGML_TYPE_I8:   FUNC<int8_t>      (__VA_ARGS__); break; \
+        default: GGML_ABORT("unsupported PARTIAL type '%s'", ggml_type_name(tensor->type)); \
+    }
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -1726,31 +1866,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
-            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
-            GGML_ASSERT(offset % sizeof(float) == 0);
-            GGML_ASSERT(size   % sizeof(float) == 0);
-            const size_t n_values = size / sizeof(float);
-            size_t n_contributors = 0;
-            for (size_t j = 0; j < n_bufs; j++) {
-                n_contributors += split_state.ne[j] != 0;
-            }
-            const bool has_contributor_mask = n_contributors != 0;
-            if (!has_contributor_mask) {
-                n_contributors = n_bufs;
-            }
-            std::vector<float> tmp(n_values);
-            for (size_t i = 0; i < n_values; i++) {
-                tmp[i] = ((const float *) data)[i] / n_contributors;
-            }
-            std::vector<float> zero;
-            if (has_contributor_mask) {
-                zero.resize(n_values, 0.0f);
-            }
-            ggml_backend_meta_foreach(n_bufs, 0, size, [&](size_t j) {
-                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                const float * partial = has_contributor_mask && split_state.ne[j] == 0 ? zero.data() : tmp.data();
-                ggml_backend_tensor_set(simple_tensor, partial, offset, size);
-            });
+            ggml_backend_meta_partial_dispatch(ggml_backend_meta_partial_set, tensor, split_state, data, offset, size, n_bufs);
         } break;
         default: {
             GGML_ABORT("fatal error");
@@ -1849,6 +1965,10 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             // TODO other simple backend may be better
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
+        } break;
+        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            // mirror of set_tensor: each device holds value/n_contributors (0 for non-contributors), sum them
+            ggml_backend_meta_partial_dispatch(ggml_backend_meta_partial_get, tensor, data, offset, size, n_bufs);
         } break;
         default: {
             GGML_ABORT("fatal error");
@@ -2221,7 +2341,7 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
-            ggml_backend_meta_buffer_set_tensor(tensor->buffer, tensor, data, offset, size);
+            ggml_backend_meta_partial_dispatch(ggml_backend_meta_partial_set_async, backend, tensor, split_state, data, offset, size);
         } break;
         default: {
             GGML_ABORT("fatal error");
@@ -2297,13 +2417,16 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
-            ggml_backend_meta_buffer_get_tensor(tensor->buffer, tensor, data, offset, size);
+            // sums need every device read back, so the data is ready when this returns
+            ggml_backend_meta_partial_dispatch(ggml_backend_meta_partial_get_async, backend, tensor, data, offset, size);
         } break;
         default: {
             GGML_ABORT("fatal error");
         }
     }
 }
+
+#undef ggml_backend_meta_partial_dispatch
 
 static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
