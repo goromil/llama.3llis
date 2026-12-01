@@ -16,7 +16,9 @@ $inFile = $d + $Out + '-in.txt'
 [IO.File]::WriteAllText($inFile, ($Stdin -join "`n") + "`n")
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
-$p = Start-Process -FilePath $exe -ArgumentList (@('-m', $Model) + $CliArgs) `
+# Start-Process does not quote arguments containing spaces, so quote them here
+$argLine = (@('-m', $Model) + $CliArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+$p = Start-Process -FilePath $exe -ArgumentList $argLine `
     -RedirectStandardInput $inFile `
     -RedirectStandardOutput ($d + $Out + '-out.txt') `
     -RedirectStandardError ($d + $Out + '-err.txt') `

@@ -187,6 +187,9 @@ private:
     }
 
     void on_line(child_t & c, const std::string & line) {
+        if (line.empty()) {
+            return; // \r-based progress writes show up as empty lines
+        }
         if (string_starts_with(line, CMD_CHILD_TO_ROUTER_STATE)) {
             LOG_DBG("[%5d] %s", c.port, line.c_str()); // prevent spamming the log
             models.handle_child_state(c.name, line);
