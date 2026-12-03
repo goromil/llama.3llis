@@ -73,11 +73,59 @@ static __dpct_inline__ float tq2t_weight_at_t(const uint8_t * qs, const int iqs,
     return v[iqs & 3];
 }
 
-// weight iqs (0..127) of a TQP block: pair iqs/2 of step iqs>>1
-static __dpct_inline__ float tqp_weight_at(const uint8_t * qs, const int k, const int iqs, const float d) {
-    float v0, v1;
-    tq2t_point_f32(tq2t_hyb_index(2 * tqp_state(qs, k, iqs >> 1)), v0, v1);
-    return d * (iqs & 1 ? v1 : v0);
+// both weights of a TQP pair from its 16-bit state, scaled by d: one hash and
+// one codebook read serve the pair
+static __dpct_inline__ void tqp_pair(const uint32_t s, const float d, float & v0, float & v1) {
+    float ax, ay;
+    tq2t_point_f32(tq2t_hyb_index(2 * s), ax, ay);
+    v0 = d * ax;
+    v1 = d * ay;
+}
+
+// weights iqs and iqs + 1 of a TQP block. Callers start pair-aligned (even iqs)
+// except get_rows and the converters; an odd start straddles two pairs.
+static __dpct_inline__ void tqp_weights2(const uint8_t * qs, const int k, const int iqs, const float d,
+                                         float & v0, float & v1) {
+    if ((iqs & 1) == 0) {
+        tqp_pair(tqp_state(qs, k, iqs >> 1), d, v0, v1);
+    } else {
+        float p0, p1;
+        tqp_pair(tqp_state(qs, k, iqs >> 1), d, p0, p1);
+        tqp_pair(tqp_state(qs, k, (iqs >> 1) + 1), d, v0, v1);
+        v0 = p1;
+    }
+}
+
+// the 16-bit TQP states of steps 4l..4l+3 (s[j] = step 4l + j), same values as
+// tqp_state. Step t's window starts at stream bit (63 - t)*k, so the lane's
+// windows lie in the 48 bits from S = (60 - 4l)*k: step 4l + j at offset
+// (3 - j)*k. S is a multiple of 4k bits (u16 aligned), r = S & 15 is 0 or 8,
+// and r + 3k + 16 <= 41, so four words of the circular 4k-word stream cover it.
+template <int k>
+static __dpct_inline__ void tqp_states4(const uint8_t * qs, const int l, uint32_t s[4]) {
+    const int        nwords = 4*k;
+    const uint16_t * qs16   = (const uint16_t *) qs;
+    const int        S      = (60 - 4*l)*k;
+    const int        wb     = S >> 4;
+    const int        r      = S & 15;
+    const int        w1     = wb + 1 >= nwords ? wb + 1 - nwords : wb + 1;
+    const int        w2     = wb + 2 >= nwords ? wb + 2 - nwords : wb + 2;
+    const int        w3     = wb + 3 >= nwords ? wb + 3 - nwords : wb + 3;
+    const uint64_t   v      = (uint64_t) qs16[wb] | ((uint64_t) qs16[w1] << 16) |
+                              ((uint64_t) qs16[w2] << 32) | ((uint64_t) qs16[w3] << 48);
+    for (int j = 0; j < 4; ++j) {
+        s[j] = (uint32_t) (v >> (r + (3 - j)*k)) & 0xffffu;
+    }
+}
+
+// the 8 weights of lane l (steps 4l..4l+3) in stream order, for batched gemm tiles
+template <int k>
+static __dpct_inline__ void tqp_lane_weights(const uint8_t * qs, const int l, const float d, float w[8]) {
+    uint32_t s[4];
+    tqp_states4<k>(qs, l, s);
+    for (int j = 0; j < 4; ++j) {
+        tqp_pair(s[j], d, w[2*j + 0], w[2*j + 1]);
+    }
 }
 
 // --------------------------------------------------------------------------------
@@ -119,10 +167,15 @@ static __dpct_inline__ float vec_dot_tqp_q8_1(const void * __restrict__ vbq,
 
     const int8_t * b = (const int8_t *) bq8_1[iqs >> 2].qs + 8 * (iqs & 3);
 
+    uint32_t s[4];
+    tqp_states4<k>(qs, iqs, s);
+
     float sumi = 0.0f;
-    for (int t = 0; t < 4; ++t) {
-        sumi += tqp_weight_at(qs, k, 8 * iqs + 2 * t + 0, d) * (float) b[2 * t + 0];
-        sumi += tqp_weight_at(qs, k, 8 * iqs + 2 * t + 1, d) * (float) b[2 * t + 1];
+    for (int j = 0; j < 4; ++j) {
+        float v0, v1;
+        tqp_pair(s[j], d, v0, v1);
+        sumi += v0 * (float) b[2*j + 0];
+        sumi += v1 * (float) b[2*j + 1];
     }
     return sumi * bq8_1[iqs >> 2].ds[0];
 }
@@ -164,8 +217,10 @@ static void dequantize_row_tqp_sycl(const void * vx, const int64_t ib, const int
     typedef typename tqp_block_type<k>::type block_t;
     const block_t * x = (const block_t *) vx + ib;
     const float d = (float) sycl::bit_cast<sycl::half>(x->d);
-    v.x() = tqp_weight_at(x->qs, k, iqs + 0, d);
-    v.y() = tqp_weight_at(x->qs, k, iqs + 1, d);
+    float v0, v1;
+    tqp_weights2(x->qs, k, iqs, d, v0, v1);
+    v.x() = v0;
+    v.y() = v1;
 }
 
 static void dequantize_row_tq2_t_f32(const void * vx, const int64_t ib, const int iqs, float & v0, float & v1) {
@@ -189,8 +244,7 @@ static void dequantize_row_tqp_f32(const void * vx, const int64_t ib, const int 
     typedef typename tqp_block_type<k>::type block_t;
     const block_t * x = (const block_t *) vx + ib;
     const float d = (float) sycl::bit_cast<sycl::half>(x->d);
-    v0 = tqp_weight_at(x->qs, k, iqs + 0, d);
-    v1 = tqp_weight_at(x->qs, k, iqs + 1, d);
+    tqp_weights2(x->qs, k, iqs, d, v0, v1);
 }
 
 #endif // GGML_SYCL_TQP_HPP
