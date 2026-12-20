@@ -18,6 +18,7 @@
 #ifndef GGML_SYCL_TQP_HPP
 #define GGML_SYCL_TQP_HPP
 
+#include "common.hpp"
 #include "ggml-common.h"
 #include "type.hpp"
 #include "quants.hpp"
@@ -246,5 +247,16 @@ static void dequantize_row_tqp_f32(const void * vx, const int64_t ib, const int 
     const float d = (float) sycl::bit_cast<sycl::half>(x->d);
     tqp_weights2(x->qs, k, iqs, d, v0, v1);
 }
+
+// --------------------------------------------------------------------------------
+// batched gemm with in-kernel decode (tqp.cpp), ggml_sycl_op_mul_mat_t shape
+
+void ggml_sycl_op_mul_mat_tqp_gemm(
+    ggml_backend_sycl_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+    const char * src0_dd_i, const float * src1_ddf_i, const char * src1_ddq_i,
+    float * dst_dd_i, const int64_t row_low, const int64_t row_high,
+    const int64_t src1_ncols, const int64_t src1_padded_row_size,
+    const queue_ptr & stream);
 
 #endif // GGML_SYCL_TQP_HPP

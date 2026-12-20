@@ -65,6 +65,8 @@ extern int g_ggml_sycl_enable_optimize;
 extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_prioritize_dmmv;
+extern int g_ggml_sycl_enable_tqp_gemm;
+extern int g_ggml_sycl_mmid_batched;
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
 extern int g_ggml_sycl_fa_onednn;
@@ -411,6 +413,10 @@ struct ggml_backend_sycl_context {
     std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
 
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
+
+    // MUL_MAT_ID pad index tables, ctx-owned so an async H2D copy cannot read a
+    // host buffer that has gone out of scope
+    std::vector<int32_t> mmid_pad_index_host;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
 
