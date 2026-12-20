@@ -7,7 +7,7 @@
 - Flow: header -> InstallOnly branch (install deps, Setup-PortableInstall,
   next-steps, exit 0) -> dep check -> build-info lock (mismatch or
   cross-preset name -> tell user -Clean) -> Clean wipe -> configure ->
-  write lock after success configure -> ninja -j 8 build -> Portable ->
+  write lock after success configure -> ninja -j 24 build -> Portable ->
   epilog with hints.
 - Lock files: build-vulkan\.build-info-vulkan.json (per-config keys) +
   build-vulkan\.build-info.json (name=vulkan, time). Keys: shared_libs,

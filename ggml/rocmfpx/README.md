@@ -94,7 +94,7 @@ scripts/check-rocmfpx-reference.sh
 Focused backend sweep from the experiment worktree:
 
 ```bash
-cmake --build build-strix-rocmfp4 --target test-backend-ops -j 8
+cmake --build build-strix-rocmfp4 --target test-backend-ops -j 24
 timeout 120 build-strix-rocmfp4/bin/test-backend-ops test -o MUL_MAT,GET_ROWS,CPY,SET_ROWS -b CPU
 timeout 180 build-strix-rocmfp4/bin/test-backend-ops test -o MUL_MAT,GET_ROWS,CPY,SET_ROWS -b ROCm0
 timeout 180 build-strix-rocmfp4/bin/test-backend-ops test -o MUL_MAT,GET_ROWS,CPY,SET_ROWS -b Vulkan0

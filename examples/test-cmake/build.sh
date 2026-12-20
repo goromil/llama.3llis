@@ -13,6 +13,6 @@ else
 fi
 
 cmake --fresh -S . -B "${BUILD_DIR}" ${CMAKE_ARGS}
-cmake --build "${BUILD_DIR}" -j 8
+cmake --build "${BUILD_DIR}" -j 24
 
 LD_LIBRARY_PATH="${LIB_PATH}:${PWD}/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "./${BUILD_DIR}/test-cmake"
