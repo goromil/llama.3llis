@@ -354,6 +354,55 @@ Notes:
 - Validation: `builds-sycl.ps1` gates (`test-backend-ops -o MUL_MAT_ID
   -p type_a=tqp`) exercise the new path directly, knob default ON.
 
+### C2 crash fix + perf verdict (2026-12-21)
+
+Crash root cause (0xC0000005 in the batched path, seen from graph compute):
+the bucketing used the `map::find` iterator AFTER `emplace()` on a miss, so
+`it->second` was garbage and every expert that opened a NEW bucket was routed
+into bucket 0. Wrong rows per gemm batch; faults only when routing produced 2+
+buckets, which is why single-gemm shapes passed. Fix: `it =
+bucket_of.emplace(...).first` (commit c2e22cb80). Gates green: MUL_MAT_ID
+333/333 x4 runs, MUL_MAT 222/222 x2, mainline `n_mats=32,n_used=10` regression
+family 236/236 x2.
+
+Perf A/B (llama-bench, Gyro L TQ3_0-noPLE + --ple, -r 1 -p 2048 -n 128,
+router unloaded and STAYING free - reload_events=0):
+
+| config                     | knob=1 | knob=0 |
+|---|---|---|
+| -sm layer  -ub 512         | 26.98  | 28.45  |
+| -sm tensor -ub 2048        | 14.18  | 14.45  |
+
+No hop: the batched path is within noise of the per-expert loop (slightly
+under). Dense control run (Qwen3.8-27B-Q4_K_XL, -sm layer): pp512 813 t/s -
+the machine and oneDNN are healthy, so the MoE expert path is the gap, as the
+roofline says. NOTE: the 237/255 t/s pp figures in this doc are NOT reproducible
+on the knob=0 build today (measured 14-28 t/s on the same shapes); treat them as
+history, the honest MoE pp baseline is ~14 t/s (tensor, ub 2048).
+
+Tooling (2026-12-21): `builds-sycl.ps1 -Bench` gained `-Sm`/`-Ub`/`-Knob` and
+runs llama-bench with `-v` (load/offload detail lands in stderr); it now also
+guards the router free-window (the macube router autoloads within seconds of an
+unload, so unload + poll-until-empty before any timed run).
+`run-cli-sycl.ps1` accepts `-CliArgs` as a single comma string, fixing the
+`pwsh -File` array join that passed all args as one token.
+
+## What is NOT implemented (odit 2026-12-21, against this doc)
+
+- int8 linears (the trellis "advanced" lever): `to_s8_sycl` does not exist;
+  `ggml_sycl_mul_mat_id_batched` carries the `TODO(int8): s8 variant + scales`
+  at :5306. Needs s8 dequant with the per-128 TQP d folded to per-row scales,
+  activation q8_1 quant, and a dnnl s8 matmul in `gemm.hpp` (today f16/f32/bf16
+  only). This is the traffic cut: f16 scratch is 2x the s8 bytes, and s8 unlocks
+  the 367 TOPS XMX rate.
+- bf16 scratch for the dequant+oneDNN path (D7): `ggml_get_to_bf16_sycl`
+  (convert.cpp:864) still handles only F32/F16/BF16; quant types unconverted.
+- ids stay host-side: per-layer D2H copy + host counting sort; the device-side
+  sort/scatter variant was never built.
+- C1 int8 dpas fused kernel: not started (parked behind the C2 decision).
+- oneDNN Graph fused SDPA lever: knob exists (`GGML_SYCL_FA_ONEDNN`), the C2
+  "later lever" pass over attention was never done.
+
 ## Permanent tooling (2026-12-06)
 
 - `private/tools/builds-sycl.ps1`: build (-j 8, icx OOMs at -j 24) + ops gates
@@ -385,7 +434,7 @@ invoke it with the var already set to gate the fused path.
 | `GGML_SYCL_ENABLE_ESIMD=0/1` | `esimd.hpp` availability (`GGML_SYCL_DMMV_HAS_ESIMD`) | not set by ps1 | 1 | all ESIMD kernels incl. the dmmv decode matvec path | shipped default, suite green | stage A tg 20.9 t/s measured with it ON | keep default |
 | `GGML_SYCL_DEBUG=1` | none | not set by ps1 | 0 | verbose per-op/per-kernel logging | n/a | WARNING: floods 292 MB stderr on the 13k-prompt `-sm tensor` run and looks like a hang (1800 s); use the one-shot fprintf markers instead | avoid on big runs |
 | `GGML_SYCL_PRIORITIZE_DMMV=1` | none | not set by ps1 | 0 | prefer dmmv over other paths for batched matvec | untouched | untouched | not a project knob |
-| `GGML_SYCL_MMID_BATCHED=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | C2: expert-bucketed strided-batched oneDNN gemm for MUL_MAT_ID prompt path (TQP5/6/7, ne12>1): whole-tensor f16 dequant + ~1-3 batched gemms per matrix instead of 512 calls | ops gate MUL_MAT_ID type_a=tqp (see builds-sycl-MUL_MAT_ID.txt) | see bench results below | active default, C2 |
+| `GGML_SYCL_MMID_BATCHED=0/1` | `GGML_SYCL_DNNL` oneDNN build | `-Knob` (builds-sycl.ps1 -Bench) | 1 | C2: expert-bucketed strided-batched oneDNN gemm for MUL_MAT_ID prompt path (TQP5/6/7, ne12>1): whole-tensor f16 dequant + ~1-3 batched gemms per matrix instead of 512 calls | ops gate MUL_MAT_ID type_a=tqp 333/333 green (crash fixed 2026-12-21, see C2 perf verdict) | no hop: within noise of knob=0 (14.2 vs 14.5 pp2048 tensor ub2048); dequant traffic unchanged, launch count collapsed - launch count was not the binding cost | active default, C2; the pp win needs the int8/bf16 traffic cuts below |
 | `GGML_SYCL_ENABLE_OPT=0/1` | none | not set by ps1 | 1 | general SYCL op optimizations | suite green (default) | n/a | shipped default |
 | `GGML_SYCL_ENABLE_DNN=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | oneDNN `row_gemm`/batched gemm for mul_mat (the path C2 accelerates) | suite green | the 237 t/s pp baseline runs on it | keep default, C2 target |
 | `GGML_SYCL_ENABLE_MKL_FA=0/1` | oneDNN/MKL build | not set by ps1 | 1 | MKL-based flash attention | green | n/a | shipped default |

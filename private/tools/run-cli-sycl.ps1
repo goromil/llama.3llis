@@ -3,7 +3,9 @@
 #        .\run-cli-sycl.ps1 -Model <gguf> -CliArgs @('-sm','tensor',...) -TimeoutSec 1200
 param(
     [string]$Model = 'E:/DataVolume/Models/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE.gguf',
-    [string[]]$CliArgs = @('-sm', 'layer', '-ngl', '99', '-fa', 'on', '-lm', 'none', '-c', '16384', '--ngram-on-disk', '-p', 'hi', '-n', '4', '--temp', '0'),
+    # string[] works when dot-sourcing; `pwsh -File` joins arrays into ONE string
+    # ("a,b,c"), so accept a single string here too - the split below fixes both
+    $CliArgs = @('-sm', 'layer', '-ngl', '99', '-fa', 'on', '-lm', 'none', '-c', '16384', '--ngram-on-disk', '-p', 'hi', '-n', '4', '--temp', '0'),
     [string[]]$Stdin = @('/exit'),
     [string]$Out = 'run-cli-sycl',
     [int]$TimeoutSec = 150,
@@ -12,6 +14,8 @@ param(
 $d = 'C:/Users/admin/AppData/Local/Temp/opencode/'
 $exe = 'C:/Users/gorom/source/ai/agentai/llama.cpp/build-sycl/bin/llama-cli.exe'
 $setvars = 'C:\Program Files (x86)\Intel\oneAPI\setvars.bat'
+
+if ($CliArgs -isnot [array]) { $CliArgs = @($CliArgs -split ',') }
 
 # the router reloads its model on 8080 mid-test; free the VRAM right before starting unless opted out
 if (-not $NoUnload) {

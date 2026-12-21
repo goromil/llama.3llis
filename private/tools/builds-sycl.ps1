@@ -15,10 +15,15 @@
 #   .\builds-sycl.ps1                  # incremental build + ops gate
 #   .\builds-sycl.ps1 -Reconf          # cmake configure first (new .cpp files)
 #   .\builds-sycl.ps1 -Bench           # also llama-bench smoke (~5 min + load)
+#   .\builds-sycl.ps1 -Bench -Sm tensor -Ub 2048 -Knob 0   # A/B the MMID knob;
+#     bench runs with -v so stderr carries the load/offload detail
 param(
     [switch]$Reconf,
     [switch]$Bench,
-    [string]$Model = 'E:/DataVolume/Models/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE.gguf'
+    [string]$Model = 'E:/DataVolume/Models/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE.gguf',
+    [string]$Sm = 'layer',
+    [int]$Ub = 512,
+    [string]$Knob = ''
 )
 $repo = 'C:/Users/gorom/source/ai/agentai/llama.cpp'
 $bin = "$repo/build-sycl/bin"
@@ -67,25 +72,44 @@ function Invoke-OpsGate([string]$op) {
     return $ok
 }
 
+function Get-RouterLoaded {
+    try {
+        $r = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/models' -Headers @{Authorization='Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='} -TimeoutSec 5
+        @($r.data | Where-Object { @('running','loaded','loading') -contains $_.status.value })
+    } catch { @() }
+}
+
 Write-Host 'unloading 8080 model ...'
 node "$repo/private/tools/unload8080.js"
+# the router autoloads fast; wait for the free window instead of racing it
+$guard = 0
+while ((Get-RouterLoaded).Count -gt 0 -and $guard -lt 10) {
+    node "$repo/private/tools/unload8080.js" | Out-Null
+    $guard++
+    Start-Sleep -Seconds 3
+}
 
 if (-not (Invoke-OpsGate 'MUL_MAT')) { exit 1 }
 if (-not (Invoke-OpsGate 'MUL_MAT_ID')) { exit 1 }
 
 if ($Bench) {
+    if ($Knob -ne '') { $env:GGML_SYCL_MMID_BATCHED = $Knob }
     # the model file has no PLE table on disk; --ple is required and implies the
-    # on-disk n-gram reader here. llama-bench prompt/gen sizes are -p/-n (NOT -pp)
+    # on-disk n-gram reader here. llama-bench prompt/gen sizes are -p/-n (NOT -pp).
+    # -v puts the load/offload detail into stderr; without it a bad run is undiagnosable
     $out = $d + 'builds-sycl-bench.txt'
     $argLine = @('-m', $Model, '--ple', $ple,
-                 '-sm', 'layer', '-ngl', '99', '-fa', 'on', '-lm', 'none',
-                 '-r', '1', '-p', '2048', '-n', '128') -join ' '
+                 '-sm', $Sm, '-ngl', '99', '-fa', 'on', '-lm', 'none',
+                 '-b', '2048', '-ub', $Ub,
+                 '-r', '1', '-p', '2048', '-n', '128', '-v') -join ' '
     $p = Start-Process -FilePath "$bin/llama-bench.exe" -ArgumentList $argLine `
         -RedirectStandardOutput $out -RedirectStandardError ($d + 'builds-sycl-bench-err.txt') `
         -PassThru -WindowStyle Hidden
     Write-Host ('llama-bench pid=' + $p.Id)
     if (-not $p.WaitForExit(1200000)) { $p.Kill(); Write-Host 'BENCH TIMEOUT'; exit 1 }
     Get-Content $out | Select-Object -Last 6
+    $l = Get-RouterLoaded
+    if ($l.Count -gt 0) { Write-Host ('WARNING router reloaded during bench: ' + ($l.id -join ',')) }
     Write-Host 'BENCH done'
 }
 Write-Host 'ALL GATES OK'
