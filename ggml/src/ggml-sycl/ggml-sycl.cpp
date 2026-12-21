@@ -5282,7 +5282,7 @@ static bool ggml_sycl_mul_mat_id_batched(
             }
             auto it = bucket_of.find(n);
             if (it == bucket_of.end()) {
-                bucket_of.emplace(n, buckets.size());
+                it = bucket_of.emplace(n, buckets.size()).first;
                 buckets.push_back({n, {}});
             }
             buckets[it->second].experts.push_back(e);
