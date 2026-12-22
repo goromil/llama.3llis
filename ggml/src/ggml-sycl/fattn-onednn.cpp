@@ -431,6 +431,13 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     tensor to(E.out, eng, outf_ptr);
     E.cp.execute(strm, ti, {to});
 
+    static bool once = false;
+    if (!once) {
+        once = true;
+        fprintf(stderr, "[fa-onednn] fused SDPA executing: dev=%d H=%lld Hkv=%lld q=%lld seq=%lld d=%lld\n",
+                ggml_sycl_get_device(), (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d);
+    }
+
     permute_sdpa_out_sycl(outf_ptr, (float *) dst->data, mb, H, q, d, stream);
     // Single device needs no sync: the dnnl stream wraps this same in-order queue, so the SDPA
     // serializes with the staging kernels before it and the permute/pool reuse after it. The

@@ -67,6 +67,8 @@ extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_prioritize_dmmv;
 extern int g_ggml_sycl_enable_tqp_gemm;
 extern int g_ggml_sycl_mmid_batched;
+extern int g_ggml_sycl_dnn_bf16_scratch;
+extern int g_ggml_sycl_dnn_s8;
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
 extern int g_ggml_sycl_fa_onednn;

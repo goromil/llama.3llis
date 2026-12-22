@@ -88,6 +88,54 @@ public:
 
         gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
     }
+
+    // s8 x s8 -> f32 with per-row scales on a and per-col scales on b
+    static void row_gemm_s8(ggml_backend_sycl_context & ctx, int m, int n, int k,
+        const void * a, const float * sa, const void * b, const float * sb,
+        float * c, const queue_ptr & q) {
+
+        auto stream = ctx.stream_dnnl(q);
+        auto eng = ctx.engine_dnnl(q);
+
+        const auto a_in_md = dnnl::memory::desc({ m, k }, dt::s8, tag::ab);
+        // activations are token-major (token j at j*k, k contiguous), matching
+        // gemm()'s b strides {1, k}, not tag::ab
+        const auto b_in_md = dnnl::memory::desc({ k, n }, dt::s8, dnnl::memory::dims{ 1, k });
+        // c must match gemm()'s col-major-with-ld-m layout, not tag::ab
+        const auto c_md    = dnnl::memory::desc({ m, n }, dt::f32, dnnl::memory::dims{ 1, m });
+
+        dnnl::primitive_attr primitive_attr;
+        primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        primitive_attr.set_scales_mask(DNNL_ARG_SRC, 1 << 0);
+        primitive_attr.set_scales_mask(DNNL_ARG_WEIGHTS, 1 << 1);
+
+        auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
+        auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));
+        auto matmul_pd = dnnl::matmul::primitive_desc(eng, a_in_md, b_in_md, c_md, primitive_attr);
+        auto c_mem = dnnl::memory(c_md, eng, c);
+
+        const auto sa_md = dnnl::memory::desc({ m }, dt::f32, dnnl::memory::dims{ 1 });
+        const auto sb_md = dnnl::memory::desc({ n }, dt::f32, dnnl::memory::dims{ 1 });
+        auto sa_mem = dnnl::memory(sa_md, eng, const_cast<float*>(sa));
+        auto sb_mem = dnnl::memory(sb_md, eng, const_cast<float*>(sb));
+
+        const auto scratchpad_md = matmul_pd.scratchpad_desc();
+        ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
+        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
+        auto scratchpad_mem = dnnl::memory(scratchpad_md, eng, scratchpad_ptr);
+
+        auto matmul_prim = dnnl::matmul(matmul_pd);
+
+        std::unordered_map<int, dnnl::memory> matmul_args;
+        matmul_args.insert({ DNNL_ARG_SRC, a_mem });
+        matmul_args.insert({ DNNL_ARG_WEIGHTS, b_mem });
+        matmul_args.insert({ DNNL_ARG_DST, c_mem });
+        matmul_args.insert({ DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sa_mem });
+        matmul_args.insert({ DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sb_mem });
+        matmul_args.insert({ DNNL_ARG_SCRATCHPAD, scratchpad_mem });
+
+        matmul_prim.execute(stream, matmul_args);
+    }
 };
 
 #endif

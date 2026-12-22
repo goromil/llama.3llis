@@ -108,6 +108,8 @@ int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_enable_tqp_gemm = 0;
 int g_ggml_sycl_mmid_batched = 1;
+int g_ggml_sycl_dnn_bf16_scratch = 1;
+int g_ggml_sycl_dnn_s8 = 1;
 int g_ggml_sycl_use_async_mem_op = 0;
 int g_ggml_sycl_use_async_mem_op_requested = 1;
 int g_ggml_sycl_use_level_zero_api = 0;
@@ -368,6 +370,8 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_enable_tqp_gemm = ggml_sycl_get_env("GGML_SYCL_ENABLE_TQP_GEMM", 0);
         g_ggml_sycl_mmid_batched = ggml_sycl_get_env("GGML_SYCL_MMID_BATCHED", 1);
+        g_ggml_sycl_dnn_bf16_scratch = ggml_sycl_get_env("GGML_SYCL_DNN_BF16_SCRATCH", 1);
+        g_ggml_sycl_dnn_s8 = ggml_sycl_get_env("GGML_SYCL_DNN_S8", 1);
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
         g_ggml_sycl_use_level_zero_api = ggml_sycl_get_env("GGML_SYCL_USE_LEVEL_ZERO_API", 1);
@@ -455,6 +459,8 @@ static void ggml_check_sycl() try {
 #if defined(GGML_SYCL_DNNL)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
+        GGML_LOG_INFO("  GGML_SYCL_DNN_BF16_SCRATCH: %d\n", g_ggml_sycl_dnn_bf16_scratch);
+        GGML_LOG_INFO("  GGML_SYCL_DNN_S8: %d\n", g_ggml_sycl_dnn_s8);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
@@ -2988,6 +2994,50 @@ inline void ggml_sycl_op_mul_mat_sycl(
         GGML_UNUSED(src1_padded_row_size);
         return;
     }
+
+    // D8: trellis weights requantized to per-row s8, activations to per-token s8,
+    // oneDNN int8 matmul with per-row/per-col scales, f32 out
+    if (g_ggml_sycl_dnn_s8 && g_ggml_sycl_enable_dnn && ggml_sycl_is_trellis_type(src0->type) &&
+        src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) &&
+        row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_DEFAULT) {
+        ggml_sycl_pool_alloc<int8_t> src0_as_s8(ctx.pool(), row_diff*ne00);
+        ggml_sycl_pool_alloc<float>  src0_scales(ctx.pool(), row_diff);
+        ggml_sycl_trellis_to_s8_sycl(src0->type, src0_dd_i, src0_as_s8.get(), src0_scales.get(),
+                                     ne00, row_diff*ne00, stream);
+
+        ggml_sycl_pool_alloc<int8_t> src1_as_s8(ctx.pool(), src1_ncols*ne10);
+        ggml_sycl_pool_alloc<float>  src1_scales(ctx.pool(), src1_ncols);
+        f32_row_to_s8_sycl(src1_ddf_i, src1_as_s8.get(), src1_scales.get(), ne10, src1_ncols, stream);
+
+        DnnlGemmWrapper::row_gemm_s8(ctx, row_diff, src1_ncols, ne10,
+                                     src0_as_s8.get(), src0_scales.get(),
+                                     src1_as_s8.get(), src1_scales.get(),
+                                     dst_dd_i, stream);
+        return;
+    }
+
+    // D7: trellis src0 through bf16 scratch instead of f16 (half the scratch traffic);
+    // to_bf16 only covers the trellis types, other quantized types keep the f16 path
+    if (ggml_sycl_is_trellis_type(src0->type) && g_ggml_sycl_dnn_bf16_scratch && g_ggml_sycl_enable_dnn &&
+        ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
+        dst->op_params[0] == GGML_PREC_DEFAULT) {
+        using bf16_t = sycl::ext::oneapi::bfloat16;
+        const to_bf16_sycl_t to_src0_bf16 = ggml_get_to_bf16_sycl(src0->type, dst);
+        GGML_ASSERT(to_src0_bf16 != nullptr);
+        ggml_sycl_pool_alloc<bf16_t> src0_as_bf16(ctx.pool(), row_diff*ne00);
+        to_src0_bf16(src0_dd_i, src0_as_bf16.get(), row_diff*ne00, stream);
+
+        const to_bf16_sycl_t to_bf16_sycl = ggml_get_to_bf16_sycl(src1->type, dst);
+        GGML_ASSERT(to_bf16_sycl != nullptr);
+        ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
+        to_bf16_sycl(src1_ddf_i, src1_as_bf16.get(), src1_ncols*ne10, stream);
+
+        DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10,
+                                  src0_as_bf16.get(), DnnlGemmWrapper::to_dt<bf16_t>(),
+                                  src1_as_bf16.get(), DnnlGemmWrapper::to_dt<bf16_t>(),
+                                  dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+        return;
+    }
 #endif
 
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
@@ -5133,9 +5183,10 @@ __dpct_inline__ static void k_copy_dst_from_contiguous(
     }
 }
 
-// gather routed rows into padded slots, f32 -> f16. pad slots read routed row 0.
+// gather routed rows into padded slots, f32 -> T. pad slots read routed row 0.
+template <typename T>
 __dpct_inline__ static void k_copy_src1_to_padded(
-    const char *__restrict__ src1_original, sycl::half *__restrict__ src1_padded,
+    const char *__restrict__ src1_original, T *__restrict__ src1_padded,
     const mmid_row_mapping *__restrict__ row_mapping,
     const int32_t *__restrict__ pad_index,
     int64_t ne11, size_t nb11, size_t nb12,
@@ -5147,12 +5198,12 @@ __dpct_inline__ static void k_copy_src1_to_padded(
     const int64_t i12 = row_mapping[routed].i2;
 
     const float * src_row = (const float *)(src1_original + i11*nb11 + i12*nb12);
-    sycl::half *  dst_row = src1_padded + (size_t) padded_row*nb11 / sizeof(float);
+    T *           dst_row = src1_padded + (size_t) padded_row*nb11 / sizeof(float);
 
 #pragma unroll
     for (int j = item_ct1.get_local_id(2); j < nb11 / (long) sizeof(float);
          j += item_ct1.get_local_range(2)) {
-        dst_row[j] = sycl::half(src_row[j]);
+        dst_row[j] = T(src_row[j]);
     }
 }
 
@@ -5220,12 +5271,32 @@ static void mmid_counting_sort_rows(
 }
 
 #if GGML_SYCL_DNNL
-// Prompt fast path for MUL_MAT_ID (ne12 > 1): one whole-tensor dequant of the
-// expert weights into uniform-stride scratch, then strided-batched oneDNN gemms
-// over experts bucketed by next-pow2 routed-row count. Replaces the n_as-call
-// loop; weights of one gemm batch are consecutive expert ids.
-// Returns false to fall back to that loop. weight_t is the dequant output dtype
-// (f16 now, int8 planned for the prefill GEMM lever).
+// Prompt fast path for MUL_MAT_ID (ne12 > 1): experts bucketed by next-pow2
+// routed-row count, batches over consecutive expert ids, replacing the
+// n_as-call loop. With the s8 dpas lever (GGML_SYCL_ENABLE_TQP_GEMM=2) the
+// trellis weights feed mul_mat_tqp_gemm_s8_batched directly, no dequant
+// scratch; otherwise a whole-tensor f16 dequant feeds strided-batched oneDNN
+// gemms. Returns false to fall back to the loop.
+template <typename T>
+static void mmid_submit_src1_pad_copy(const char * src1_original, T * src1_pad,
+                                      const mmid_row_mapping * row_map, const int32_t * pad_index,
+                                      int64_t ne11, size_t nb11, size_t nb12, int64_t K,
+                                      int64_t total_padded, unsigned int max_wg,
+                                      const queue_ptr & stream) {
+    sycl::range<3> block_dims(1, 1, std::min((unsigned int) K, max_wg));
+    sycl::range<3> grid_dims(1, 1, total_padded);
+    stream->submit([&](sycl::handler &cgh) {
+        T *__restrict src1_pad_get = src1_pad;
+        const mmid_row_mapping *__restrict row_map_get = row_map;
+        const int32_t *__restrict pad_index_get = pad_index;
+        cgh.parallel_for(sycl::nd_range<3>(grid_dims*block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) {
+                k_copy_src1_to_padded(src1_original, src1_pad_get, row_map_get,
+                                      pad_index_get, ne11, nb11, nb12, item_ct1);
+            });
+    });
+}
+
 template <typename weight_t>
 static bool ggml_sycl_mul_mat_id_batched(
         ggml_backend_sycl_context & ctx,
@@ -5303,14 +5374,8 @@ static bool ggml_sycl_mul_mat_id_batched(
 
     const queue_ptr stream = ctx.stream();
 
-    // whole-tensor weight dequant, one launch. TODO(int8): s8 variant + scales
-    const to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(src0->type, dst);
-    GGML_ASSERT(to_fp16 != nullptr);
-    ggml_sycl_pool_alloc<weight_t> w_deq(ctx.pool(), (size_t) K*M*n_as);
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        to_fp16(src0->data, (sycl::half *) w_deq.get(), K*M*n_as, stream)));
+    const bool use_s8 = g_ggml_sycl_enable_tqp_gemm == 2;
 
-    ggml_sycl_pool_alloc<sycl::half> src1_pad(ctx.pool(), (size_t) total_padded*K);
     ggml_sycl_pool_alloc<float>      dst_pad (ctx.pool(), (size_t) total_padded*M);
     ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), n_routed_rows);
     ggml_sycl_pool_alloc<int32_t> dev_pad_index(ctx.pool(), total_padded + n_routed_rows);
@@ -5344,40 +5409,68 @@ static bool ggml_sycl_mul_mat_id_batched(
     const size_t nb1 = dst->nb[1];
     const size_t nb2 = dst->nb[2];
 
-    {
-        sycl::range<3> block_dims(1, 1, std::min((unsigned int) K, max_work_group_size));
-        sycl::range<3> grid_dims(1, 1, total_padded);
-        stream->submit([&](sycl::handler &cgh) {
-            sycl::half *__restrict src1_pad_get = src1_pad.get();
-            const mmid_row_mapping *__restrict row_map_get = dev_row_mapping.get();
-            const int32_t *__restrict pad_index_get = dev_pad_index.get();
-            cgh.parallel_for(sycl::nd_range<3>(grid_dims*block_dims, block_dims),
-                [=](sycl::nd_item<3> item_ct1) {
-                    k_copy_src1_to_padded(src1_original, src1_pad_get, row_map_get,
-                                          pad_index_get, ne11, nb11, nb12, item_ct1);
-                });
-        });
-    }
+    if (use_s8) {
+        const int    tqp_k    = src0->type == GGML_TYPE_TQP5 ? 5 :
+                                src0->type == GGML_TYPE_TQP6 ? 6 : 7;
+        const size_t w_stride = tqp_weight_slice_bytes(tqp_k, M, K);
 
-    for (const auto & bucket : buckets) {
-        int64_t run_start = 0;
-        while (run_start < (int64_t) bucket.experts.size()) {
-            int64_t run_end = run_start + 1;
-            while (run_end < (int64_t) bucket.experts.size() &&
-                   bucket.experts[run_end] == bucket.experts[run_end - 1] + 1) {
-                run_end++;
+        ggml_sycl_pool_alloc<float> src1_pad(ctx.pool(), (size_t) total_padded*K);
+        mmid_submit_src1_pad_copy(src1_original, src1_pad.get(), dev_row_mapping.get(),
+                                  dev_pad_index.get(), ne11, nb11, nb12, K, total_padded,
+                                  max_work_group_size, stream);
+
+        for (const auto & bucket : buckets) {
+            int64_t run_start = 0;
+            while (run_start < (int64_t) bucket.experts.size()) {
+                int64_t run_end = run_start + 1;
+                while (run_end < (int64_t) bucket.experts.size() &&
+                       bucket.experts[run_end] == bucket.experts[run_end - 1] + 1) {
+                    run_end++;
+                }
+                const int64_t e0      = bucket.experts[run_start];
+                const int64_t run_len = run_end - run_start;
+                const int64_t base    = padded_base_of_expert[e0];
+                mul_mat_tqp_gemm_s8_batched(tqp_k,
+                    (const char *) src0->data + (size_t) e0*w_stride, w_stride,
+                    src1_pad.get() + (size_t) base*K, (size_t) bucket.n_rows*K,
+                    dst_pad.get() + (size_t) base*M, (size_t) bucket.n_rows*M,
+                    (int) bucket.n_rows, (int) M, (int) M, (int) K, (int) run_len, stream);
+                run_start = run_end;
             }
-            const int64_t e0      = bucket.experts[run_start];
-            const int64_t run_len = run_end - run_start;
-            const int64_t base    = padded_base_of_expert[e0];
-            DnnlGemmWrapper::gemm(ctx, (int) M, (int) bucket.n_rows, (int) K,
-                (const weight_t *) w_deq.get() + e0*M*K, DnnlGemmWrapper::to_dt<weight_t>(),
-                1, K, M*K,
-                src1_pad.get() + base*K, DnnlGemmWrapper::to_dt<sycl::half>(),
-                1, K, bucket.n_rows*K,
-                dst_pad.get() + base*M, DnnlGemmWrapper::to_dt<float>(),
-                stream, run_len, run_len);
-            run_start = run_end;
+        }
+    } else {
+        // whole-tensor weight dequant, one launch
+        const to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(src0->type, dst);
+        GGML_ASSERT(to_fp16 != nullptr);
+        ggml_sycl_pool_alloc<weight_t> w_deq(ctx.pool(), (size_t) K*M*n_as);
+        SYCL_CHECK(CHECK_TRY_ERROR(
+            to_fp16(src0->data, (sycl::half *) w_deq.get(), K*M*n_as, stream)));
+
+        ggml_sycl_pool_alloc<sycl::half> src1_pad(ctx.pool(), (size_t) total_padded*K);
+        mmid_submit_src1_pad_copy(src1_original, src1_pad.get(), dev_row_mapping.get(),
+                                  dev_pad_index.get(), ne11, nb11, nb12, K, total_padded,
+                                  max_work_group_size, stream);
+
+        for (const auto & bucket : buckets) {
+            int64_t run_start = 0;
+            while (run_start < (int64_t) bucket.experts.size()) {
+                int64_t run_end = run_start + 1;
+                while (run_end < (int64_t) bucket.experts.size() &&
+                       bucket.experts[run_end] == bucket.experts[run_end - 1] + 1) {
+                    run_end++;
+                }
+                const int64_t e0      = bucket.experts[run_start];
+                const int64_t run_len = run_end - run_start;
+                const int64_t base    = padded_base_of_expert[e0];
+                DnnlGemmWrapper::gemm(ctx, (int) M, (int) bucket.n_rows, (int) K,
+                    (const weight_t *) w_deq.get() + e0*M*K, DnnlGemmWrapper::to_dt<weight_t>(),
+                    1, K, M*K,
+                    src1_pad.get() + base*K, DnnlGemmWrapper::to_dt<sycl::half>(),
+                    1, K, bucket.n_rows*K,
+                    dst_pad.get() + base*M, DnnlGemmWrapper::to_dt<float>(),
+                    stream, run_len, run_len);
+                run_start = run_end;
+            }
         }
     }
 

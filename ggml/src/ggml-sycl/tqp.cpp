@@ -31,15 +31,23 @@
 #define TQP_GEMM_ROWS_WG 2
 #define TQP_GEMM_NCB     WARP_SIZE
 
+// batch strides step to the next matrix in a batch (mmid expert runs); the dense
+// path uses batch=1 with zero strides
 template <int k>
 static void tqp_gemm_kernel(const char * __restrict__ w, const float * __restrict__ x,
                             float * __restrict__ y, const int ncols, const int nrows,
                             const int ldc, const int ne10, sycl::nd_item<3> item_ct1,
-                            float * xloc) {
+                            float * xloc, const size_t w_stride, const size_t x_stride,
+                            const size_t y_stride) {
     typedef typename tqp_block_type<k>::type block_t;
 
     const sycl::group grp  = item_ct1.get_group();
     const sycl::sub_group sg = item_ct1.get_sub_group();
+
+    const size_t b = item_ct1.get_group(2);
+    w += b*w_stride;
+    x += b*x_stride;
+    y += b*y_stride;
 
     const int lane   = item_ct1.get_local_id(2);
     const int col0   = grp.get_group_id(0) * TQP_GEMM_NCB;
@@ -84,12 +92,16 @@ static void tqp_gemm_kernel(const char * __restrict__ w, const float * __restric
     }
 }
 
+// w/x/y span ncols x nrows; batch matrices step by w_stride bytes / x_stride,
+// y_stride elements
 template <int k>
 static void mul_mat_tqp_gemm_sycl(const char * w, const float * x, float * y,
                                   const int ncols, const int nrows, const int ldc,
-                                  const int ne10, queue_ptr stream) {
+                                  const int ne10, queue_ptr stream,
+                                  const int batch = 1, const size_t w_stride = 0,
+                                  const size_t x_stride = 0, const size_t y_stride = 0) {
     const sycl::range<3> grid((ncols + TQP_GEMM_NCB - 1) / TQP_GEMM_NCB,
-                              (nrows + TQP_GEMM_ROWS_WG - 1) / TQP_GEMM_ROWS_WG, 1);
+                              (nrows + TQP_GEMM_ROWS_WG - 1) / TQP_GEMM_ROWS_WG, batch);
     const sycl::range<3> block_dims(1, TQP_GEMM_ROWS_WG, WARP_SIZE);
 
     stream->submit([&](sycl::handler & cgh) {
@@ -98,7 +110,7 @@ static void mul_mat_tqp_gemm_sycl(const char * w, const float * x, float * y,
             sycl::nd_range<3>(grid * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 tqp_gemm_kernel<k>(w, x, y, ncols, nrows, ldc, ne10, item_ct1,
-                                   xloc.get_pointer());
+                                   xloc.get_pointer(), w_stride, x_stride, y_stride);
             });
     });
 }
@@ -273,6 +285,216 @@ static void mul_mat_tqp_gemm_dp(const char * w, const float * x, float * y,
 
 #endif // TQP_HAS_ESIMD
 
+#ifdef TQP_HAS_ESIMD
+
+// C1 int8 fused lever: same WG/tile structure as the f16 dp kernel, but the
+// dpas operands are s8 (XMX s8 rate is 2x f16, and per-block weights decode to
+// 64B of s8 instead of 128B of f16). The per-128-block d is NOT folded into
+// the s8 weights: weights decode to one global-scale s8 codebook, each block's
+// s32 partial is rescaled by d * sx before the f32 accumulate. Tokens are
+// quantized to s8 per (token, block) with scale sx = max|x|/127, in-register.
+// Operand layouts device-probed (s8dpas-probe, 2026-12-22):
+// dpas<8,8,int,int,s8,s8> exec 16, K=32 per dpas, B dword = 4 s8 k-values of
+// one token, token n's 8 slice dwords at stride 16, C[m][n] at lane m*16+n.
+// The codebook s8 table is the CUDA tq_lut-i8.cuh one, computed here from
+// tq2t_lut_f16 (RMS err 0.0085 of codebook std, far below the trellis err).
+#define TQ_LUT_I8_SCALE (3.984375f / 127.0f)
+#define TQ_LUT_I8_INV   (127.0f / 3.984375f)
+
+template <int k>
+ESIMD_INLINE void tqp_gemm_dp_s8_kernel(const char * w, const float * x, float * y,
+                                        const int ldc, const int ne10,
+                                        sycl::local_accessor<float, 1> c_slm,
+                                        const sycl::nd_item<3> & it,
+                                        const size_t w_stride, const size_t x_stride,
+                                        const size_t y_stride) {
+    using namespace sycl::ext::intel::esimd;
+    typedef typename tqp_block_type<k>::type block_t;
+
+    const size_t b = it.get_group(2);
+    w += b*w_stride;
+    x += b*x_stride;
+    y += b*y_stride;
+
+    const int tid   = it.get_local_id(2);
+    const int row0  = it.get_group(1)*16;
+    const int tok0  = it.get_group(0)*16;
+    const int nblks = ne10 / QK_TQP;
+
+    // C partials, reached through the generic address space
+    float * cs = (float *) (void *) c_slm.get_pointer();
+
+    const simd<uint32_t, 32> li(0u, 1u);
+
+    simd<float, 128> C0 = 0.0f;  // rows  0..7
+    simd<float, 128> C1 = 0.0f;  // rows  8..15
+
+    // sxv[e] = sx[e%16] needs per-element scalars: size-1 regions are illegal,
+    // so merge a broadcast scalar through constant e%16==n masks
+    const simd<uint32_t, 128> ei(0u, 1u);
+    simd_mask<128> sxm[16];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        sxm[n] = (ei % 16u == (uint32_t) n);
+    }
+
+    // tiles are always full: the caller runs dpas on 16-aligned row/col spans
+    // and the SIMT kernel on the tails
+    for (int kb = tid; kb < nblks; kb += TQP_GEMM_WG) {
+        // x tile: 16 tokens x 128 f32 -> s8, per (token, block) scale sx
+        simd<int8_t, 128> xi8[16];
+        float sx[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            simd<float, 128> v = block_load<float, 128>(x + (size_t) (tok0 + r)*ne10 + kb*QK_TQP);
+            const float  mx = hmax<float>(abs(v));
+            const float  isx = mx > 0.0f ? 127.0f / mx : 0.0f;
+            sx[r] = mx * (1.0f / 127.0f);
+            // esimd convert float->int truncates, so round through floor(x+0.5)
+            xi8[r] = convert<int8_t>(min(max(floor<float>(v * isx + 0.5f), -127.0f), 127.0f));
+        }
+
+        // w tile: 16 rows x 128 weights decoded to s8 (d kept for the rescale).
+        // Decode is the f16 kernel's (see the comment there); only the lut
+        // tail differs: the f16 pair becomes an s8 pair at TQ_LUT_I8_SCALE.
+        const block_t * wrow = (const block_t *) w + (size_t) row0*nblks + kb;
+        simd<int8_t, 128> wd8[16];
+        float dv[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const block_t * blk = wrow + (size_t) r*nblks;
+            const uintptr_t qa = (uintptr_t) blk->qs;
+            const uint32_t pa  = (uint32_t) (qa & 3);            // stream byte phase
+            const char *   wa  = (const char *) (qa & ~3ull);    // 4-aligned base
+            const uint32_t nby = 8*k + pa;                       // stream bytes from wa
+            dv[r] = (float) sycl::bit_cast<sycl::half>(blk->d);
+            // stream's first 32 bits, from the 4 bytes at qs (in bounds, 8k >= 40)
+            const uint32_t sd0 = (uint8_t) wa[pa]      | ((uint8_t) wa[pa + 1] << 8) |
+                                 ((uint8_t) wa[pa + 2] << 16) | ((uint8_t) wa[pa + 3] << 24);
+            // stream's last 16 bits (2-aligned)
+            const uint32_t qt = (uint32_t) *(const uint16_t *) (blk->qs + 8*k - 2);
+
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const simd<uint32_t, 32> offA = (uint32_t) ((63 - 32*h)*k + pa*8) - li*(uint32_t) k;
+                const simd<uint32_t, 32> by   = min(offA >> 3, nby - 4u);  // gather byte offset
+                const simd<uint32_t, 32> w0   = gather<uint32_t>((const uint32_t *) wa, by);
+                simd<uint32_t, 32> s = (w0 >> min(offA - 8u*by, 31u)) & 0xffffu;
+
+                if (h == 0) {
+                    const simd<uint32_t, 32> rem = (uint32_t) (64*k + pa*8) - offA;
+                    const simd_mask<32> wrap = rem < 16u;
+                    const simd<uint32_t, 32> rc = merge(rem, simd<uint32_t, 32>(16u), wrap);
+                    // wrapped window = the stream's last rc bits, then its first 16-rc
+                    const simd<uint32_t, 32> fix = (qt >> (16u - rc)) |
+                                                   ((sd0 & ((simd<uint32_t, 32>(1u) << (16u - rc)) - 1u)) << rc);
+                    s = merge(fix, s, wrap);
+                }
+                const simd<uint32_t, 32> e = ((s & TQ_STATE_MASK) * 0x9e3779b1u) >> 21;
+                // one gather per pair: the u32 at lut + 4*idx holds both halves
+                simd<uint32_t, 32> plut = gather<uint32_t>(
+                        (const uint32_t *) &tq2t_lut_f16[0], e*4u);
+                simd<sycl::half, 64> hl = plut.template bit_cast_view<sycl::half>();
+                wd8[r].template select<64, 1>(h*64) =
+                    convert<int8_t>(min(max(floor<float>(convert<float>(hl) * TQ_LUT_I8_INV + 0.5f), -127.0f), 127.0f));
+            }
+        }
+
+        simd<int, 128> P0 = 0;  // s32 partials for this block
+        simd<int, 128> P1 = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            // B: VNNI dwords, token n's 8 dwords of slice q at stride 16
+            simd<uint32_t, 128> Bdw = 0u;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                simd<uint32_t, 32> xdu = xi8[n].template bit_cast_view<uint32_t>();
+                Bdw.template select<8, 16>(n) = xdu.template select<8, 1>(q*8);
+            }
+            simd<int8_t, 512> Bq = Bdw.template bit_cast_view<int8_t>();
+            // A: row r's 32 s8 of slice q at stride 32, rows 0..7 / 8..15
+            simd<int8_t, 256> A0 = 0, A1 = 0;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                A0.template select<32, 1>(r*32) = wd8[r].template select<32, 1>(q*32);
+                A1.template select<32, 1>(r*32) = wd8[r + 8].template select<32, 1>(q*32);
+            }
+            P0 = xmx::dpas<8, 8, int, int, int8_t, int8_t>(P0, Bq, A0);
+            P1 = xmx::dpas<8, 8, int, int, int8_t, int8_t>(P1, Bq, A1);
+        }
+
+        // rescale the block's s32 partial: value = s32 * (d*TQ_LUT_I8_SCALE) * sx.
+        // C element e is row e/16, token e%16, so per-row d and per-token sx
+        // are uniform-scalar region fills (e/16 and e%16 patterns).
+        simd<float, 128> d0v = 0.0f, d1v = 0.0f, sxv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            d0v.template select<16, 1>(r*16) = dv[r] * TQ_LUT_I8_SCALE;
+            d1v.template select<16, 1>(r*16) = dv[r + 8] * TQ_LUT_I8_SCALE;
+        }
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            sxv = merge(simd<float, 128>(sx[n]), sxv, sxm[n]);
+        }
+        C0 += convert<float>(P0) * d0v * sxv;
+        C1 += convert<float>(P1) * d1v * sxv;
+    }
+
+    // sum the per-thread C partials (threads split the k blocks), store the tile
+    block_store(cs + tid*256, C0);
+    block_store(cs + tid*256 + 128, C1);
+    it.barrier(sycl::access::fence_space::local_space);
+
+    if (tid == 0) {
+#pragma unroll
+        for (int t = 1; t < TQP_GEMM_WG; ++t) {
+            C0 += block_load<float, 128>(cs + t*256);
+            C1 += block_load<float, 128>(cs + t*256 + 128);
+        }
+        block_store(cs, C0);
+        block_store(cs + 128, C1);
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+
+    // y is col-major so the 16 rows of a token are contiguous: each thread
+    // transposes its 4 columns out of the SLM tile and stores them as 4
+    // 16-float runs
+    float * ycol = y + row0 + (size_t) (tok0 + tid*4)*ldc;
+    simd<float, 128> c0 = block_load<float, 128>(cs);
+    simd<float, 128> c1 = block_load<float, 128>(cs + 128);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        simd<float, 16> v;
+        v.select<8, 1>(0) = c0.select<8, 16>(tid*4 + c);
+        v.select<8, 1>(8) = c1.select<8, 16>(tid*4 + c);
+        block_store(ycol + c*ldc, v);
+    }
+}
+
+// w/x/y span ncols x nrows and must be multiples of 16 in both dims; batch
+// matrices step by w_stride bytes / x_stride, y_stride elements
+template <int k>
+static void mul_mat_tqp_gemm_dp_s8(const char * w, const float * x, float * y,
+                                   const int ncols, const int nrows, const int ldc,
+                                   const int ne10, queue_ptr stream,
+                                   const int batch = 1, const size_t w_stride = 0,
+                                   const size_t x_stride = 0, const size_t y_stride = 0) {
+    const sycl::range<3> grid(ncols / 16, nrows / 16, batch);
+    const sycl::range<3> block_dims(1, 1, TQP_GEMM_WG);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> c_slm(sycl::range<1>(TQP_GEMM_WG*256), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<3>(grid * block_dims, block_dims),
+            [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+                tqp_gemm_dp_s8_kernel<k>(w, x, y, ldc, ne10, c_slm, it,
+                                         w_stride, x_stride, y_stride);
+            });
+    });
+}
+
+#endif // TQP_HAS_ESIMD
+
 // dpas for the 16-aligned row x col block, SIMT kernel for the tails
 template <int k>
 static void run_tqp_gemm(const char * w, const float * x, float * y,
@@ -283,7 +505,11 @@ static void run_tqp_gemm(const char * w, const float * x, float * y,
     const int ncols_full = ncols & ~15;
     if (nrows_full >= 16 && ncols_full >= 16) {
         const int nblks = ne10 / QK_TQP;
-        mul_mat_tqp_gemm_dp<k>(w, x, y, ncols_full, nrows_full, ldc, ne10, stream);
+        if (g_ggml_sycl_enable_tqp_gemm == 2) {
+            mul_mat_tqp_gemm_dp_s8<k>(w, x, y, ncols_full, nrows_full, ldc, ne10, stream);
+        } else {
+            mul_mat_tqp_gemm_dp<k>(w, x, y, ncols_full, nrows_full, ldc, ne10, stream);
+        }
         if (nrows_full < nrows) {
             mul_mat_tqp_gemm_sycl<k>(w + (size_t) nrows_full*nblks*sizeof(typename tqp_block_type<k>::type),
                                       x, y + nrows_full, ncols_full, nrows - nrows_full, ldc, ne10, stream);
@@ -296,6 +522,62 @@ static void run_tqp_gemm(const char * w, const float * x, float * y,
     }
 #endif
     mul_mat_tqp_gemm_sycl<k>(w, x, y, ncols, nrows, ldc, ne10, stream);
+}
+
+// batched entry for the mmid padded layout: batch = consecutive experts, the
+// matrices step by uniform strides (see mul_mat_tqp_gemm_s8_batched)
+template <int k>
+static void run_tqp_gemm_batched(const char * w, size_t w_stride, const float * x,
+                                 size_t x_stride, float * y, size_t y_stride,
+                                 const int ncols, const int nrows, const int ldc,
+                                 const int ne10, const int batch, queue_ptr stream) {
+#ifdef TQP_HAS_ESIMD
+    const int nrows_full = nrows & ~15;
+    const int ncols_full = ncols & ~15;
+    if (nrows_full >= 16 && ncols_full >= 16) {
+        const int nblks = ne10 / QK_TQP;
+        mul_mat_tqp_gemm_dp_s8<k>(w, x, y, ncols_full, nrows_full, ldc, ne10, stream,
+                                  batch, w_stride, x_stride, y_stride);
+        if (nrows_full < nrows) {
+            mul_mat_tqp_gemm_sycl<k>(w + (size_t) nrows_full*nblks*sizeof(typename tqp_block_type<k>::type),
+                                      x, y + nrows_full, ncols_full, nrows - nrows_full, ldc, ne10, stream,
+                                      batch, w_stride, x_stride, y_stride);
+        }
+        if (ncols_full < ncols) {
+            mul_mat_tqp_gemm_sycl<k>(w, x + (size_t) ncols_full*ne10, y + (size_t) ncols_full*ldc,
+                                      ncols - ncols_full, nrows, ldc, ne10, stream,
+                                      batch, w_stride, x_stride, y_stride);
+        }
+        return;
+    }
+#endif
+    mul_mat_tqp_gemm_sycl<k>(w, x, y, ncols, nrows, ldc, ne10, stream,
+                             batch, w_stride, x_stride, y_stride);
+}
+
+size_t tqp_weight_slice_bytes(int tqp_k, int64_t M, int64_t K) {
+    const int64_t nblks = K / QK_TQP;
+    switch (tqp_k) {
+        case 5: return (size_t) M*nblks*sizeof(block_tqp5);
+        case 6: return (size_t) M*nblks*sizeof(block_tqp6);
+        case 7: return (size_t) M*nblks*sizeof(block_tqp7);
+        default:
+            GGML_ABORT("tqp gemm batched: unsupported type %d", tqp_k);
+    }
+}
+
+void mul_mat_tqp_gemm_s8_batched(int tqp_k, const char * w, size_t w_stride,
+                                 const float * x, size_t x_stride,
+                                 float * y, size_t y_stride,
+                                 int ncols, int nrows, int ldc, int ne10,
+                                 int batch, queue_ptr stream) {
+    switch (tqp_k) {
+        case 5: run_tqp_gemm_batched<5>(w, w_stride, x, x_stride, y, y_stride, ncols, nrows, ldc, ne10, batch, stream); break;
+        case 6: run_tqp_gemm_batched<6>(w, w_stride, x, x_stride, y, y_stride, ncols, nrows, ldc, ne10, batch, stream); break;
+        case 7: run_tqp_gemm_batched<7>(w, w_stride, x, x_stride, y, y_stride, ncols, nrows, ldc, ne10, batch, stream); break;
+        default:
+            GGML_ABORT("tqp gemm batched: unsupported type %d", tqp_k);
+    }
 }
 
 void ggml_sycl_op_mul_mat_tqp_gemm(

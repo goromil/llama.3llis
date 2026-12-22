@@ -869,6 +869,20 @@ to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * /*dst*/) {
             return convert_unary_sycl<sycl::half>;
         case GGML_TYPE_BF16:
             return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
+        // quant src0 for the bf16 scratch + row_gemm path (D7); the block
+        // kernels write through the dst_t template, same dequant math as f16
+        case GGML_TYPE_TQ2_T:
+            return dequantize_block_sycl<QK_TQ2_T, 1, dequantize_row_tq2_t_sycl>;
+        case GGML_TYPE_TQK6:
+            return dequantize_block_sycl<QK_TQK, 1, dequantize_row_tqk_sycl<6>>;
+        case GGML_TYPE_TQK7:
+            return dequantize_block_sycl<QK_TQK, 1, dequantize_row_tqk_sycl<7>>;
+        case GGML_TYPE_TQP5:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<5>>;
+        case GGML_TYPE_TQP6:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<6>>;
+        case GGML_TYPE_TQP7:
+            return dequantize_block_sycl<QK_TQP, 1, dequantize_row_tqp_sycl<7>>;
         default:
             GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
             return nullptr;

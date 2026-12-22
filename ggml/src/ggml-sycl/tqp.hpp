@@ -249,6 +249,119 @@ static void dequantize_row_tqp_f32(const void * vx, const int64_t ib, const int 
 }
 
 // --------------------------------------------------------------------------------
+// per-row int8 requantization for the oneDNN s8 gemm path. dnnl matmul scales are
+// per-row/per-col only, so the per-128-block d gets folded into one per-row scale
+// (scales[row] = max|w| / 127). One workgroup per row, two passes: max, then quantize.
+
+struct trellis_quad_tq2t {
+    static __dpct_inline__ void get(const uint8_t * qs, const int iqs, const float d, float * v) {
+        tq2t_quad_from_state(tq2t_state(qs, iqs >> 2), d, v);
+    }
+};
+
+template <int k> struct trellis_quad_tqk {
+    static __dpct_inline__ void get(const uint8_t * qs, const int iqs, const float d, float * v) {
+        tq2t_quad_from_state(tqk_state(qs, k, iqs >> 2), d, v);
+    }
+};
+
+template <int k> struct trellis_quad_tqp {
+    static __dpct_inline__ void get(const uint8_t * qs, const int iqs, const float d, float * v) {
+        tqp_weights2(qs, k, iqs + 0, d, v[0], v[1]);
+        tqp_weights2(qs, k, iqs + 2, d, v[2], v[3]);
+    }
+};
+
+template <int QK, typename block_t, typename quad_op>
+static void trellis_row_to_s8_sycl(const void * vx, int8_t * y, float * s,
+                                   const int64_t ne00, const int64_t ne, dpct::queue_ptr stream) {
+    const int64_t nrows = ne / ne00;
+    const int     nquad = (int) (ne00 / 4);
+
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, nrows) * sycl::range<3>(1, 1, 128),
+                          sycl::range<3>(1, 1, 128)),
+        [=](sycl::nd_item<3> item_ct1) {
+            const int64_t row = item_ct1.get_group(2);
+            const int     tid = item_ct1.get_local_id(2);
+
+            const block_t * blocks = (const block_t *) vx + row * (ne00 / QK);
+            float           mx     = 0.0f;
+            for (int q = tid; q < nquad; q += 128) {
+                const block_t * b = blocks + q / (QK/4);
+                const float     d = (float) sycl::bit_cast<sycl::half>(b->d);
+                float           v[4];
+                quad_op::get(b->qs, (q % (QK/4)) * 4, d, v);
+                for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(v[j]));
+            }
+            mx = sycl::reduce_over_group(item_ct1.get_group(), mx, sycl::maximum<float>());
+
+            const float ds = mx / 127.0f;
+            if (tid == 0) {
+                s[row] = ds;
+            }
+            int8_t * yr = y + row * ne00;
+            for (int q = tid; q < nquad; q += 128) {
+                const block_t * b = blocks + q / (QK/4);
+                const float     d = (float) sycl::bit_cast<sycl::half>(b->d);
+                float           v[4];
+                quad_op::get(b->qs, (q % (QK/4)) * 4, d, v);
+                for (int j = 0; j < 4; ++j) {
+                    float w = ds > 0.0f ? rintf(v[j] / ds) : 0.0f;
+                    yr[4*q + j] = (int8_t) fminf(fmaxf(w, -127.0f), 127.0f);
+                }
+            }
+        });
+}
+
+// same per-row scheme for the f32 activations: one workgroup per column (token)
+static void f32_row_to_s8_sycl(const float * x, int8_t * y, float * s,
+                               const int64_t ne00, const int64_t ncols, dpct::queue_ptr stream) {
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, ncols) * sycl::range<3>(1, 1, 128),
+                          sycl::range<3>(1, 1, 128)),
+        [=](sycl::nd_item<3> item_ct1) {
+            const int64_t col = item_ct1.get_group(2);
+            const int     tid = item_ct1.get_local_id(2);
+
+            const float * xr = x + col * ne00;
+            float         mx = 0.0f;
+            for (int64_t i = tid; i < ne00; i += 128) mx = fmaxf(mx, fabsf(xr[i]));
+            mx = sycl::reduce_over_group(item_ct1.get_group(), mx, sycl::maximum<float>());
+
+            const float ds = mx / 127.0f;
+            if (tid == 0) {
+                s[col] = ds;
+            }
+            int8_t * yr = y + col * ne00;
+            for (int64_t i = tid; i < ne00; i += 128) {
+                float w = ds > 0.0f ? rintf(xr[i] / ds) : 0.0f;
+                yr[i] = (int8_t) fminf(fmaxf(w, -127.0f), 127.0f);
+            }
+        });
+}
+
+static void ggml_sycl_trellis_to_s8_sycl(enum ggml_type type, const void * vx, int8_t * y, float * s,
+                                         const int64_t ne00, const int64_t ne, dpct::queue_ptr stream) {
+    switch (type) {
+        case GGML_TYPE_TQ2_T:
+            trellis_row_to_s8_sycl<QK_TQ2_T, block_tq2_t, trellis_quad_tq2t>(vx, y, s, ne00, ne, stream); break;
+        case GGML_TYPE_TQK6:
+            trellis_row_to_s8_sycl<QK_TQK, block_tqk6, trellis_quad_tqk<6>>(vx, y, s, ne00, ne, stream); break;
+        case GGML_TYPE_TQK7:
+            trellis_row_to_s8_sycl<QK_TQK, block_tqk7, trellis_quad_tqk<7>>(vx, y, s, ne00, ne, stream); break;
+        case GGML_TYPE_TQP5:
+            trellis_row_to_s8_sycl<QK_TQP, block_tqp5, trellis_quad_tqp<5>>(vx, y, s, ne00, ne, stream); break;
+        case GGML_TYPE_TQP6:
+            trellis_row_to_s8_sycl<QK_TQP, block_tqp6, trellis_quad_tqp<6>>(vx, y, s, ne00, ne, stream); break;
+        case GGML_TYPE_TQP7:
+            trellis_row_to_s8_sycl<QK_TQP, block_tqp7, trellis_quad_tqp<7>>(vx, y, s, ne00, ne, stream); break;
+        default:
+            GGML_ABORT("trellis s8 requant: unsupported type %s", ggml_type_name(type));
+    }
+}
+
+// --------------------------------------------------------------------------------
 // batched gemm with in-kernel decode (tqp.cpp), ggml_sycl_op_mul_mat_t shape
 
 void ggml_sycl_op_mul_mat_tqp_gemm(
@@ -258,5 +371,15 @@ void ggml_sycl_op_mul_mat_tqp_gemm(
     float * dst_dd_i, const int64_t row_low, const int64_t row_high,
     const int64_t src1_ncols, const int64_t src1_padded_row_size,
     const queue_ptr & stream);
+
+// s8 dpas gemm over a batch of consecutive expert weight slices (mmid padded
+// layout): w is the first slice (M x ne10 trellis blocks), batch steps by
+// w_stride bytes; x rows step by x_stride f32, y rows step by y_stride floats
+size_t tqp_weight_slice_bytes(int tqp_k, int64_t M, int64_t K);
+void mul_mat_tqp_gemm_s8_batched(int tqp_k, const char * w, size_t w_stride,
+                                 const float * x, size_t x_stride,
+                                 float * y, size_t y_stride,
+                                 int ncols, int nrows, int ldc, int ne10,
+                                 int batch, queue_ptr stream);
 
 #endif // GGML_SYCL_TQP_HPP
