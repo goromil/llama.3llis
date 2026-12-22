@@ -414,8 +414,11 @@ device-side s8 weight cache - not a faster kernel loop.
 - ids stay host-side: per-layer D2H copy + host counting sort; the device-side
   sort/scatter variant was never built.
 - C1 int8 dpas fused kernel: DONE + parked (see the 2026-12-22 status above).
-- oneDNN Graph fused SDPA lever: knob exists (`GGML_SYCL_FA_ONEDNN`), the C2
-  "later lever" pass over attention was never done.
+- T5 fused SDPA (2026-12-22, DONE): oneDNN Graph SDPA and own TILE are within
+  noise on Gyro L pp at 512/2048/8192, and oneDNN pays ~130 s graph compile per
+  shape set; upstream MKL GEMM FA gives WRONG results on Battlemage (hsk=256
+  masked GQA/MQA, kv >= 1024, ops gate ERR ~1.0). Both default OFF; own TILE is
+  the default FA path, both levers stay env opt-in.
 
 ## Permanent tooling (2026-12-06)
 
@@ -454,8 +457,8 @@ invoke it with the var already set to gate the fused path.
 | `GGML_SYCL_DNN_S8=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | D8: TQP5/6/7 x f32 MUL_MAT through s8 oneDNN gemm: per-row s8 requant of the trellis rows (per-128 d folded into one row scale, `tqp.hpp`), per-token s8 activations, `row_gemm_s8` with dnnl per-row/per-col scales, f32 dst (s32 dst truncates - probe-verified) | ops gate MUL_MAT 222/222 + MUL_MAT_ID 333/333 green 2026-12-21; layout fixes along the way: c desc must be ld-m col-major, b desc strides {1,k} not tag::ab, c_mem bound to the requested desc not pd.dst_desc() | not benched standalone; cuts weight scratch traffic 2x vs bf16 scratch and unlocks XMX s8 rate for dense linears | active default (flipped 2026-12-21) |
 | `GGML_SYCL_ENABLE_OPT=0/1` | none | not set by ps1 | 1 | general SYCL op optimizations | suite green (default) | n/a | shipped default |
 | `GGML_SYCL_ENABLE_DNN=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | oneDNN `row_gemm`/batched gemm for mul_mat (the path C2 accelerates) | suite green | the 237 t/s pp baseline runs on it | keep default, C2 target |
-| `GGML_SYCL_ENABLE_MKL_FA=0/1` | oneDNN/MKL build | not set by ps1 | 1 | MKL-based flash attention | green | n/a | shipped default |
-| `GGML_SYCL_FA_ONEDNN=0/1` | oneDNN build | not set by ps1 | 1 | oneDNN-graph fused SDPA | green | n/a; the "oneDNN Graph fused SDPA" later lever keys off this | keep default |
+| `GGML_SYCL_ENABLE_MKL_FA=0/1` | oneDNN/MKL build | not set by ps1 | 0 | MKL GEMM flash attention for pp (n_kv >= 1024, GQA/MQA, d %% 64) | upstream default 1 FAILS the FLASH_ATTN_EXT ops gate on Battlemage: ERR ~1.0-1.17 on hsk=256 masked GQA/MQA kv>=1025 (2 failing cases); with =0 the gate is green 3/3 | pp2048/8192 370/348 vs TILE 355/344 but the output is wrong | default OFF 2026-12-22 (broken on BMG), env opt-in |
+| `GGML_SYCL_FA_ONEDNN=0/1` | oneDNN build | not set by ps1 | 0 | oneDNN-graph fused SDPA for pp (q >= 32) | FLASH_ATTN_EXT gate green both settings | Gyro L pp512/2048/8192: 201/359/342 vs own TILE 203/355/344 (within noise) plus ~130 s oneDNN graph compile per shape set at startup | default OFF 2026-12-22 (T5 kernel-first: no win, own kernel by default), env opt-in |
 | `GGML_SYCL_FA_ONEDNN_MAX_KV=<n>` | oneDNN build | not set by ps1 | 0 (auto) | KV cap where the oneDNN FA path is chosen | green | n/a | untouched |
 | `GGML_SYCL_ENABLE_FLASH_ATTN=0/1` | none | not set by ps1 | 1 | master FA switch | green | n/a | shipped default |
 | `GGML_SYCL_ENABLE_VMM=0/1` | none | not set by ps1 | 1 | Level-Zero virtual-memory-manager allocations | green | n/a | shipped default |
