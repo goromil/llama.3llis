@@ -52,7 +52,10 @@ if ($Reconf) {
         -U 'SYCL_INCLUDE_DIR' -U 'SYCL_INCLUDE_SYCL_DIR' -U 'SYCL_LIBRARY*' `
         -U 'SYCL_PACKAGE_DIR' -U 'SYCL_COMPILER*' -U 'IntelSYCL_DIR' `
         -B "$repo/build-sycl"
-    cmake -S $repo -B "$repo/build-sycl"
+    # full-feature config, explicit so a fresh cache can never silently drop a feature
+    cmake -S $repo -B "$repo/build-sycl" `
+        -DGGML_SYCL=ON -DGGML_SYCL_DNN=ON -DGGML_SYCL_F16=ON -DGGML_SYCL_GRAPH=ON `
+        -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON -DCMAKE_BUILD_TYPE=Release
     if ($LASTEXITCODE) { Write-Host 'RECONF FAILED'; exit 1 }
 }
 

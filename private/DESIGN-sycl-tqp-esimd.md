@@ -389,17 +389,31 @@ unload, so unload + poll-until-empty before any timed run).
 
 ## What is NOT implemented (odit 2026-12-21, against this doc)
 
-- int8 linears (the trellis "advanced" lever): `to_s8_sycl` does not exist;
-  `ggml_sycl_mul_mat_id_batched` carries the `TODO(int8): s8 variant + scales`
-  at :5306. Needs s8 dequant with the per-128 TQP d folded to per-row scales,
-  activation q8_1 quant, and a dnnl s8 matmul in `gemm.hpp` (today f16/f32/bf16
-  only). This is the traffic cut: f16 scratch is 2x the s8 bytes, and s8 unlocks
-  the 367 TOPS XMX rate.
+Status update (2026-12-21, second odit): items 1 and 2 below are DONE and
+ops-gate green (see the knob table rows `GGML_SYCL_DNN_S8` /
+`GGML_SYCL_DNN_BF16_SCRATCH`, both default-on). Item 5 reduced to verification:
+fattn-onednn.cpp fully implements oneDNN Graph SDPA and the knob is default-on;
+what is missing is proof that Gyro L shapes engage it (runtime print added).
+Status update (2026-12-22, third odit): item 4 (C1 int8 dpas fused kernel) is
+now CODED, gate green (222/222 + 333/333 at knob=2), and MEASURED SLOW - parked.
+`tqp_gemm_dp_s8_kernel` decodes the trellis stream to s8 in-register and runs
+dpas<8,8,s32,s8>; `mul_mat_tqp_gemm_s8_batched` batches consecutive experts for
+the mmid padded layout (grid.z, uniform strides), wired into
+`ggml_sycl_mul_mat_id_batched` behind `GGML_SYCL_ENABLE_TQP_GEMM=2`. Gyro L pp
+matrix (PLE on SSD): knob=0 365/357/365 t/s vs knob=2 95/95/54 t/s at
+pp2048/8192/512. The per-128-block decode (2 byte-gathers + 2 LUT gathers +
+rounding per half-block, x16 rows) is compute-bound and costs more than the
+f16 dequant traffic it saves. The lever needs the decode amortized - e.g. a
+device-side s8 weight cache - not a faster kernel loop.
+
+- int8 linears (the trellis "advanced" lever): dense path DONE via D8
+  (`trellis_row_to_s8_sycl` + `row_gemm_s8`, default-on); mmid fused s8 kernel
+  exists (knob=2) but is parked per the measurement above.
 - bf16 scratch for the dequant+oneDNN path (D7): `ggml_get_to_bf16_sycl`
   (convert.cpp:864) still handles only F32/F16/BF16; quant types unconverted.
 - ids stay host-side: per-layer D2H copy + host counting sort; the device-side
   sort/scatter variant was never built.
-- C1 int8 dpas fused kernel: not started (parked behind the C2 decision).
+- C1 int8 dpas fused kernel: DONE + parked (see the 2026-12-22 status above).
 - oneDNN Graph fused SDPA lever: knob exists (`GGML_SYCL_FA_ONEDNN`), the C2
   "later lever" pass over attention was never done.
 
@@ -431,10 +445,13 @@ invoke it with the var already set to gate the fused path.
 | runtime enabler | build/compile gate | ps1 flag | backend default | what it enables | quality result | performance result | status |
 |---|---|---|---|---|---|---|---|
 | `GGML_SYCL_ENABLE_TQP_GEMM=1` | `tqp.cpp` compiled unconditionally; dpas body under `TQP_HAS_ESIMD` | none (removed 2026-12-07) | 0 | fused TQP5/6/7 gemm with in-kernel trellis decode, dpas f16 register-only (mode-18 idiom), MUL_MAT + MUL_MAT_ID when `ne11 > MMVQ_MAX_BATCH_SIZE(8)`, `ne0 % QK_TQP == 0`, f32 src1/dst, non-sycl-split buft | ops gates MUL_MAT 222/222 + MUL_MAT_ID 333/333 (`-p type_a=tqp`) green on 2026.1 and on the real 2026.2 build (2026-12-06); `-sm tensor` marker fires on both devices, coherent generation | FAILED the >= 3x-oneDNN gate: kernel 0.33-0.77 TF vs oneDNN 3.7-11 TF on the 512-expert proxy shapes; e2e `-sm tensor` pp 79.1 t/s (knob=1) vs 237.2 t/s (knob=0) | PARKED, backend default OFF; kept compiled as C2 scaffolding, A/B via the env var |
+| `GGML_SYCL_ENABLE_TQP_GEMM=2` | same compile gate; s8 dpas body under `TQP_HAS_ESIMD` | none | 0 | s8 fused variant (dpas<8,8,s32,s8>, in-register trellis->s8 codebook decode, per-block s32 rescale `d*sx`): MUL_MAT dense; plus batched mmid expert runs via `mul_mat_tqp_gemm_s8_batched` (grid.z batching, f32 padded src1) | ops gates 222/222 + 333/333 green 2026-12-22 (after the floor(x+0.5) rounding fix, esimd convert float->s8 truncates) | Gyro L pp matrix, PLE on SSD: knob=2 54/95/94 t/s vs knob=0 148/365/352 at pp512/2048/8192 (3.8x slower) | PARKED: decode is compute-bound; revisit only with an amortized device-side s8 weight cache |
 | `GGML_SYCL_ENABLE_ESIMD=0/1` | `esimd.hpp` availability (`GGML_SYCL_DMMV_HAS_ESIMD`) | not set by ps1 | 1 | all ESIMD kernels incl. the dmmv decode matvec path | shipped default, suite green | stage A tg 20.9 t/s measured with it ON | keep default |
 | `GGML_SYCL_DEBUG=1` | none | not set by ps1 | 0 | verbose per-op/per-kernel logging | n/a | WARNING: floods 292 MB stderr on the 13k-prompt `-sm tensor` run and looks like a hang (1800 s); use the one-shot fprintf markers instead | avoid on big runs |
 | `GGML_SYCL_PRIORITIZE_DMMV=1` | none | not set by ps1 | 0 | prefer dmmv over other paths for batched matvec | untouched | untouched | not a project knob |
 | `GGML_SYCL_MMID_BATCHED=0/1` | `GGML_SYCL_DNNL` oneDNN build | `-Knob` (builds-sycl.ps1 -Bench) | 1 | C2: expert-bucketed strided-batched oneDNN gemm for MUL_MAT_ID prompt path (TQP5/6/7, ne12>1): whole-tensor f16 dequant + ~1-3 batched gemms per matrix instead of 512 calls | ops gate MUL_MAT_ID type_a=tqp 333/333 green (crash fixed 2026-12-21, see C2 perf verdict) | no hop: within noise of knob=0 (14.2 vs 14.5 pp2048 tensor ub2048); dequant traffic unchanged, launch count collapsed - launch count was not the binding cost | active default, C2; the pp win needs the int8/bf16 traffic cuts below |
+| `GGML_SYCL_DNN_BF16_SCRATCH=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | D7: quantized src0 dequant scratch in bf16 instead of f16 (same XMX rate, half the scratch traffic vs f32); needs bf16 converters for the trellis types (convert.cpp) | ops gate MUL_MAT 222/222 + MUL_MAT_ID 333/333 green 2026-12-21, after the D7 NaN fix (src0/src1 converters were conflated: f32 activations were fed through the src0-type trellis decoder) | not benched standalone (ops-gate-only per bench discipline) | active default (flipped 2026-12-21) |
+| `GGML_SYCL_DNN_S8=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | D8: TQP5/6/7 x f32 MUL_MAT through s8 oneDNN gemm: per-row s8 requant of the trellis rows (per-128 d folded into one row scale, `tqp.hpp`), per-token s8 activations, `row_gemm_s8` with dnnl per-row/per-col scales, f32 dst (s32 dst truncates - probe-verified) | ops gate MUL_MAT 222/222 + MUL_MAT_ID 333/333 green 2026-12-21; layout fixes along the way: c desc must be ld-m col-major, b desc strides {1,k} not tag::ab, c_mem bound to the requested desc not pd.dst_desc() | not benched standalone; cuts weight scratch traffic 2x vs bf16 scratch and unlocks XMX s8 rate for dense linears | active default (flipped 2026-12-21) |
 | `GGML_SYCL_ENABLE_OPT=0/1` | none | not set by ps1 | 1 | general SYCL op optimizations | suite green (default) | n/a | shipped default |
 | `GGML_SYCL_ENABLE_DNN=0/1` | `GGML_SYCL_DNNL` oneDNN build | not set by ps1 | 1 | oneDNN `row_gemm`/batched gemm for mul_mat (the path C2 accelerates) | suite green | the 237 t/s pp baseline runs on it | keep default, C2 target |
 | `GGML_SYCL_ENABLE_MKL_FA=0/1` | oneDNN/MKL build | not set by ps1 | 1 | MKL-based flash attention | green | n/a | shipped default |
