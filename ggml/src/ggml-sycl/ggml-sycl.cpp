@@ -2209,7 +2209,7 @@ k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
         dst_row[col] = col;
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
     for (int k = 2; k <= ncols_pad; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
@@ -2237,7 +2237,7 @@ k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
                         }
                     }
                 }
-                item_ct1.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item_ct1.get_group());
             }
         }
     }
@@ -2611,7 +2611,7 @@ static void top_k_scan_merge_f32(
         }
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
     if (tid != 0) {
         return;
@@ -2823,7 +2823,7 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
 
                 shared_data[tid] = max_val;
                 shared_indices[tid] = max_idx;
-                item_ct1.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item_ct1.get_group());
 
                 for (int stride = 256/2; stride > 0; stride >>= 1) {
                     if (tid < stride) {
@@ -2834,7 +2834,7 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                             shared_indices[tid] = shared_indices[tid + stride];
                         }
                     }
-                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(item_ct1.get_group());
                 }
 
 
@@ -2939,6 +2939,28 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// src1 rescale for ops that declare GGML_PREC_F32 activations while the
+// matmul runs in f16. Mirrors the Metal mul_mm_id amax path (#26223): the
+// scale is a power of two so its inverse is exact. The amax is read back and
+// computed host-side: the path only runs for explicit GGML_PREC_F32 ops, and
+// a device-pointer sycl::reduction plus a follow-up kernel misorders on this
+// stack (the reduction scratch is not reliably done before the next kernel).
+
+static void ggml_sycl_f32_to_f16_scaled(const float * src, sycl::half * dst, float inv,
+                                        size_t n, const queue_ptr & stream) {
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->parallel_for(sycl::range<1>(n),
+        [=](sycl::item<1> it) {
+            dst[it] = sycl::half(src[it] * inv);
+        })));
+}
+
+static void ggml_sycl_scale_f32_inplace(float * data, float s, size_t n, const queue_ptr & stream) {
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->parallel_for(sycl::range<1>(n),
+        [=](sycl::item<1> it) {
+            data[it] *= s;
+        })));
+}
+
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -3040,6 +3062,11 @@ inline void ggml_sycl_op_mul_mat_sycl(
     }
 #endif
 
+    // GGML_PREC_F32 on src1 means the activations may exceed the f16 range:
+    // rescale before converting to f16, undo the scale on the result
+    const bool src1_rescale = src1->type == GGML_TYPE_F32 &&
+                              ggml_get_op_params_i32(dst, 3) == GGML_PREC_F32;
+
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_DEFAULT) {
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
@@ -3057,6 +3084,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
                                          : src0_as_f16.get();
 
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
+        float src1_scale_s = 1.0f;
         if (src1->type != GGML_TYPE_F16) {
             scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
                                                  " : converting src1 to fp16");
@@ -3064,14 +3092,31 @@ inline void ggml_sycl_op_mul_mat_sycl(
             GGML_ASSERT(to_fp16_sycl != nullptr);
             size_t ne = src1_ncols*ne10;
             src1_as_f16.alloc(ne);
-            to_fp16_sycl(src1_ddf_i, src1_as_f16.get(), ne, stream);
+            if (src1_rescale) {
+                std::vector<float> host(ne);
+                SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(host.data(), src1_ddf_i, ne*sizeof(float)).wait()));
+                float amax = 0.0f;
+                for (const float v : host) {
+                    amax = std::max(amax, std::fabs(v));
+                }
+                // inf/nan amax keeps the scale at 1, the matmul is not ours to
+                // fix once the input is already broken
+                if (std::isfinite(amax) && amax > 32768.0f) {
+                    src1_scale_s = std::exp2(std::ceil(std::log2(amax)) - 15.0f);
+                }
+                ggml_sycl_f32_to_f16_scaled(src1_ddf_i, src1_as_f16.get(), 1.0f/src1_scale_s, ne, stream);
+            } else {
+                to_fp16_sycl(src1_ddf_i, src1_as_f16.get(), ne, stream);
+            }
         }
         const sycl::half *src1_ptr = src1->type == GGML_TYPE_F16
                 ? (const sycl::half *)src1->data + src1_padded_row_size
                                          : src1_as_f16.get();
 
 #if GGML_SYCL_DNNL
-        if (g_ggml_sycl_enable_dnn) {
+        // oneDNN runs with fpmath_mode::f16 and may accumulate in f16, which
+        // overflows the rescaled (f16-range) inputs; use the MKL gemm (f32 acc)
+        if (g_ggml_sycl_enable_dnn && !src1_rescale) {
                 DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
                                      DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
                                       dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
@@ -3088,6 +3133,10 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 src1_ptr, dpct::library_data_t::real_half, ne10, &beta,
                 dst_dd_i, dpct::library_data_t::real_float, ldc,
                 dpct::library_data_t::real_float)));
+        }
+
+        if (src1_rescale) {
+            ggml_sycl_scale_f32_inplace(dst_dd_i, src1_scale_s, row_diff*src1_ncols, stream);
         }
     } else {
         ggml_sycl_pool_alloc<float> src0_ddq_as_f32(ctx.pool());
@@ -5318,6 +5367,11 @@ static bool ggml_sycl_mul_mat_id_batched(
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
+    // the batched scratch converts src1 to f16, ops demanding F32 activations
+    // fall back to the per-expert loop where the amax rescale applies
+    if (ggml_get_op_params_i32(dst, 3) == GGML_PREC_F32) {
+        return false;
+    }
     if (K % QK_TQP != 0 || !ggml_is_contiguous(src0)) {
         return false;
     }
@@ -6986,6 +7040,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 // PTQ1_0 is a trit codebook with no kernels here. The trellis types it
                 // ships with (TQ2_T, TQK6/7, TQP5/6/7) decode on the fly in mmvq and dmmv.
                 if (src0_type == GGML_TYPE_PTQ1_0) {
+                    return false;
+                }
+
+                // ROCmFPx types are CPU/Vulkan ports only, no SYCL kernels.
+                if (src0_type == GGML_TYPE_Q4_0_ROCMFP4 || src0_type == GGML_TYPE_Q4_0_ROCMFP4_FAST ||
+                    src0_type == GGML_TYPE_Q3_0_ROCMFPX || src0_type == GGML_TYPE_Q6_0_ROCMFPX ||
+                    src0_type == GGML_TYPE_Q8_0_ROCMFPX || src0_type == GGML_TYPE_Q2_0_ROCMFPX) {
                     return false;
                 }
 
