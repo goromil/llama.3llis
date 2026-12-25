@@ -230,6 +230,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 #endif // GGML_SYCL_FA_ALL_QUANTS
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:
             break;
         default:
             return BEST_FATTN_KERNEL_NONE;
@@ -240,10 +241,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes.
-    // BF16 is excluded: the VEC kernel has no BF16 template (it needs GGML_SYCL_FA_ALL_QUANTS for non-F16/Q4_0/Q8_0).
+    // BF16 and IQ4_NL are excluded: the VEC kernel has no template for them;
+    // TILE dequantizes both to F16.
     const bool has_bf16 = (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16);
+    const bool has_iq4_nl = (K->type == GGML_TYPE_IQ4_NL || V->type == GGML_TYPE_IQ4_NL);
     const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0
-        && !has_bf16;
+        && !has_bf16 && !has_iq4_nl;
 
     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
     // additive -- taken only when statically supported, otherwise falls through to VEC/TILE below.

@@ -1929,7 +1929,7 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
 
     lmem[tid * 2 + 0] = reduce<float>(acc0, std::plus<>{});
     lmem[tid * 2 + 1] = reduce<float>(acc1, std::plus<>{});
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     if (tid == 0) {
         float sum0 = 0.0f;

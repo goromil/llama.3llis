@@ -910,6 +910,8 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
             return dequantize_block_nc_sycl<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_nc_sycl<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_IQ4_NL:
+            return dequantize_block_nc_sycl<QK4_NL, 1, dequantize_iq4_nl>;
         default:
             return nullptr;
     }

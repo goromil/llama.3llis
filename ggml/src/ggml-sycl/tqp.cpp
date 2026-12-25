@@ -65,7 +65,7 @@ static void tqp_gemm_kernel(const char * __restrict__ w, const float * __restric
             const int col = col0 + i / QK_TQP;
             xloc[i] = col < ncols ? x[(size_t) col * ne10 + (size_t) kb * QK_TQP + i % QK_TQP] : 0.0f;
         }
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
         float w8[8] = {};
         if (row < nrows) {
@@ -80,7 +80,7 @@ static void tqp_gemm_kernel(const char * __restrict__ w, const float * __restric
                     + w8[4] * xv[4] + w8[5] * xv[5] + w8[6] * xv[6] + w8[7] * xv[7];
             xv += QK_TQP;
         }
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
     }
 
     for (int c = 0; c < TQP_GEMM_NCB; ++c) {
@@ -110,7 +110,8 @@ static void mul_mat_tqp_gemm_sycl(const char * w, const float * x, float * y,
             sycl::nd_range<3>(grid * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 tqp_gemm_kernel<k>(w, x, y, ncols, nrows, ldc, ne10, item_ct1,
-                                   xloc.get_pointer(), w_stride, x_stride, y_stride);
+                                   xloc.get_multi_ptr<sycl::access::decorated::yes>().get(),
+                                   w_stride, x_stride, y_stride);
             });
     });
 }
@@ -144,7 +145,7 @@ ESIMD_INLINE void tqp_gemm_dp_kernel(const char * w, const float * x, float * y,
     const int nblks = ne10 / QK_TQP;
 
     // C partials, reached through the generic address space
-    float * cs = (float *) (void *) c_slm.get_pointer();
+    float * cs = (float *) (void *) c_slm.get_multi_ptr<sycl::access::decorated::yes>().get();
 
     const simd<uint32_t, 32> li(0u, 1u);
 
@@ -237,7 +238,7 @@ ESIMD_INLINE void tqp_gemm_dp_kernel(const char * w, const float * x, float * y,
     // sum the per-thread C partials (threads split the k blocks), store the tile
     block_store(cs + tid*256, C0);
     block_store(cs + tid*256 + 128, C1);
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     if (tid == 0) {
 #pragma unroll
@@ -248,7 +249,7 @@ ESIMD_INLINE void tqp_gemm_dp_kernel(const char * w, const float * x, float * y,
         block_store(cs, C0);
         block_store(cs + 128, C1);
     }
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     // y is col-major so the 16 rows of a token are contiguous: each thread
     // transposes its 4 columns out of the SLM tile and stores them as 4
@@ -322,7 +323,7 @@ ESIMD_INLINE void tqp_gemm_dp_s8_kernel(const char * w, const float * x, float *
     const int nblks = ne10 / QK_TQP;
 
     // C partials, reached through the generic address space
-    float * cs = (float *) (void *) c_slm.get_pointer();
+    float * cs = (float *) (void *) c_slm.get_multi_ptr<sycl::access::decorated::yes>().get();
 
     const simd<uint32_t, 32> li(0u, 1u);
 
@@ -443,7 +444,7 @@ ESIMD_INLINE void tqp_gemm_dp_s8_kernel(const char * w, const float * x, float *
     // sum the per-thread C partials (threads split the k blocks), store the tile
     block_store(cs + tid*256, C0);
     block_store(cs + tid*256 + 128, C1);
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     if (tid == 0) {
 #pragma unroll
@@ -454,7 +455,7 @@ ESIMD_INLINE void tqp_gemm_dp_s8_kernel(const char * w, const float * x, float *
         block_store(cs, C0);
         block_store(cs + 128, C1);
     }
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     // y is col-major so the 16 rows of a token are contiguous: each thread
     // transposes its 4 columns out of the SLM tile and stores them as 4
